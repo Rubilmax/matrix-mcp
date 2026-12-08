@@ -201,12 +201,13 @@ func TestNewAppWithEncryptedDatabase(t *testing.T) {
 	const user, device = "@bot:example.test", "MCPDEVICE"
 	server, _ := newFakeHomeserver(t, user, device)
 	cfg := Config{
-		Homeserver: server.URL, UserID: user, AccessToken: "test-session", PickleKey: "test-pickle",
+		Homeserver: server.URL, ServerName: "example.test", PickleKey: "test-pickle",
 		DBEncryption: "required", DBKey: testDatabaseKey,
 		DataDir: filepath.Join(t.TempDir(), "with?query#fragment%25"),
 	}
+	session := testMatrixSession(user, device, "test-session")
 	for range 2 {
-		app, err := NewApp(t.Context(), cfg, zerolog.Nop())
+		app, err := NewApp(t.Context(), cfg, session, context.Background(), zerolog.Nop())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -224,7 +225,7 @@ func TestNewAppWithEncryptedDatabase(t *testing.T) {
 		t.Fatal("crypto store was written in plaintext")
 	}
 	cfg.DBKey, cfg.DBEncryption = "", ""
-	if app, err := NewApp(t.Context(), cfg, zerolog.Nop()); err == nil {
+	if app, err := NewApp(t.Context(), cfg, session, context.Background(), zerolog.Nop()); err == nil {
 		app.Close()
 		t.Fatal("encrypted database opened without DATABASE_KEY")
 	}
@@ -241,5 +242,35 @@ func assertDatabaseOpenFails(t *testing.T, cfg Config, wantError string) {
 	}
 	if cfg.DBKey != "" && strings.Contains(err.Error(), cfg.DBKey) {
 		t.Fatal("database error disclosed key")
+	}
+}
+
+func TestOAuthDatabaseEncryptsMatrixCredentials(t *testing.T) {
+	hs := newOAuthHomeserver(t)
+	cfg := Config{Homeserver: hs.server.URL, ServerName: "example.test", DataDir: t.TempDir(),
+		DBEncryption: "required", DBKey: testDatabaseKey, PickleKey: "test-pickle"}
+	db, _, err := openNamedDatabase(t.Context(), cfg, "oauth.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	accounts, err := newAccounts(t.Context(), cfg, db, zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer accounts.Close()
+	if _, err := accounts.authorize(t.Context(), "alice", "correct password", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(cfg.DataDir, "oauth.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := hs.firstAccess("alice")
+	if token == "" || bytes.HasPrefix(data, []byte("SQLite format 3\x00")) || bytes.Contains(data, []byte(token)) {
+		t.Fatal("Matrix session missing or stored in plaintext")
 	}
 }
