@@ -4,7 +4,10 @@ import (
 	"context"
 	"crypto/subtle"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"strconv"
@@ -105,6 +108,9 @@ func loadConfig() (Config, error) {
 	if len(cfg.BearerToken) < 32 {
 		return cfg, errors.New("MCP_BEARER_TOKEN must be at least 32 characters")
 	}
+	if cfg.PublicURL != "" && !validIssuerURL(cfg.PublicURL) {
+		return cfg, errors.New("PUBLIC_URL must be an HTTPS origin or an HTTP loopback origin")
+	}
 	if cfg.AccessToken != "" {
 		if cfg.PublicURL != "" {
 			return cfg, errors.New("PUBLIC_URL requires MATRIX_PASSWORD for MCP OAuth; use MCP bearer authentication with MATRIX_ACCESS_TOKEN")
@@ -135,6 +141,13 @@ func requireAuth(token string, oauth *OAuth, next http.Handler) http.Handler {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "healthcheck" {
+		if err := healthcheck(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	log := zerolog.New(os.Stdout).With().Timestamp().Logger().Level(zerolog.InfoLevel)
 	if os.Getenv("DEBUG") != "" {
 		log = log.Level(zerolog.DebugLevel)
@@ -153,7 +166,10 @@ func main() {
 		svc.run(ctx, cfg, log)
 	}()
 
-	httpServer := &http.Server{Addr: cfg.ListenAddr, Handler: svc, ReadHeaderTimeout: 15 * time.Second}
+	httpServer := &http.Server{
+		Addr: cfg.ListenAddr, Handler: svc, ReadHeaderTimeout: 15 * time.Second,
+		ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10,
+	}
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -166,4 +182,28 @@ func main() {
 	}
 	<-stopped
 	svc.unlock()
+}
+
+func healthcheck() error {
+	host, port, err := net.SplitHostPort(env("LISTEN_ADDR", ":8080"))
+	if err != nil {
+		return err
+	}
+	ip, _ := netip.ParseAddr(host)
+	switch {
+	case ip.Is6() && ip.IsUnspecified():
+		host = "::1"
+	case host == "" || ip.IsUnspecified():
+		host = "127.0.0.1"
+	}
+	client := &http.Client{Timeout: 4 * time.Second, Transport: &http.Transport{}}
+	resp, err := client.Get("http://" + net.JoinHostPort(host, port) + "/healthz")
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("healthcheck: HTTP %d", resp.StatusCode)
+	}
+	return nil
 }

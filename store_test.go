@@ -75,7 +75,12 @@ func TestStoreSearch(t *testing.T) {
 	eq("date range", search(SearchQuery{Sender: "", Text: "", After: 1500, Before: 3000, RoomID: ""}), "$2")
 	eq("limit", search(SearchQuery{After: 1, Limit: 2}), "$3", "$2")
 
-	if err := s.UpdateBody(ctx, "!a:x", "$2", "edited: totally different"); err != nil {
+	if err := s.UpdateBody(ctx, "!a:x", "$2", "@other:x", "ignored text"); err != nil {
+		t.Fatal(err)
+	}
+	eq("only the original sender can edit", search(SearchQuery{Text: "thanks"}), "$2")
+	eq("other sender edit is absent", search(SearchQuery{Text: "ignored"}))
+	if err := s.UpdateBody(ctx, "!a:x", "$2", "@me:x", "edited: totally different"); err != nil {
 		t.Fatal(err)
 	}
 	eq("edit replaces old text", search(SearchQuery{Text: "thanks"}))
@@ -119,7 +124,7 @@ func TestRenameSender(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := s.UpdateBody(ctx, "!a:x", "$2", ""); err != nil {
+	if err := s.UpdateBody(ctx, "!a:x", "$2", "@wa_1:x", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.RenameSender(ctx, "!a:x", "@wa_1:x", "Žofie Nováková"); err != nil {

@@ -226,12 +226,12 @@ func (s *Store) Index(ctx context.Context, m *Message) error {
 	})
 }
 
-func (s *Store) UpdateBody(ctx context.Context, roomID id.RoomID, eventID, body string) error {
+func (s *Store) UpdateBody(ctx context.Context, roomID id.RoomID, eventID, sender, body string) error {
 	if s.exclusions.contains(roomID) || eventID == "" {
 		return nil
 	}
 	return s.db.DoTxn(ctx, nil, func(ctx context.Context) error {
-		res, err := s.db.Exec(ctx, `UPDATE mcp_messages SET body = $2 WHERE event_id = $1 AND room_id = $3`, eventID, body, roomID)
+		res, err := s.db.Exec(ctx, `UPDATE mcp_messages SET body = $2 WHERE event_id = $1 AND room_id = $3 AND sender = $4`, eventID, body, roomID, sender)
 		if err != nil {
 			return err
 		}

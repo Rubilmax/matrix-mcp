@@ -15,6 +15,8 @@ func TestLoadMatrixCredentials(t *testing.T) {
 		name, password, token, publicURL, wantError string
 	}{
 		{name: "password and OAuth", password: "test-password", publicURL: "https://mcp.example.test"},
+		{name: "insecure OAuth origin", password: "test-password", publicURL: "http://mcp.example.test", wantError: "must be an HTTPS origin"},
+		{name: "issuer path", password: "test-password", publicURL: "https://mcp.example.test/path", wantError: "must be an HTTPS origin"},
 		{name: "Matrix token", token: "test-matrix-session"},
 		{name: "missing both", wantError: "set exactly one"},
 		{name: "both set", password: "test-password", token: "test-matrix-session", wantError: "set exactly one"},

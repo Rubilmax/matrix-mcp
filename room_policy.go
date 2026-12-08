@@ -148,8 +148,14 @@ func (app *App) resolveSendRoom(ctx context.Context, ref string) (*RoomInfo, err
 		}
 		state[evt.Type][*evt.StateKey] = evt
 	}
-	if room.possibleBridgeManagement || app.rooms.roomInfo(target.id, state).possibleBridgeManagement {
+	live := app.rooms.roomInfo(target.id, state)
+	if room.possibleBridgeManagement || live.possibleBridgeManagement {
 		return nil, errBridgeManagementPolicy
+	}
+	if live.Encrypted && !room.Encrypted {
+		current := *room
+		current.Encrypted = true
+		return &current, nil
 	}
 	return room, nil
 }
