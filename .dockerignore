@@ -1,6 +1,6 @@
-.secrets
-*.zip
-.git
-.github
-evals
-*.local.*
+**
+!Dockerfile
+!go.mod
+!go.sum
+!*.go
+*.local.go

@@ -25,8 +25,9 @@ func TestStripReplyFallback(t *testing.T) {
 
 func TestAggregate(t *testing.T) {
 	msgs := []*Message{
-		{EventID: "$1", Kind: "text", Body: "helo", SenderName: "Alice"},
-		{EventID: "$2", Kind: "edit", Edits: "$1", Body: "hello"},
+		{EventID: "$1", Kind: "text", Body: "helo", Sender: "@alice:x", SenderName: "Alice"},
+		{EventID: "$2", Kind: "edit", Edits: "$1", Body: "hello", Sender: "@alice:x"},
+		{EventID: "$9", Kind: "edit", Edits: "$1", Body: "ignored", Sender: "@other:x"},
 		{EventID: "$3", Kind: "reaction", ReactTo: "$1", Body: "👍", SenderName: "Bob"},
 		{EventID: "$4", Kind: "reaction", ReactTo: "$1", Body: "👍", IsMe: true},
 		{EventID: "$5", Kind: "image", Media: &Media{Filename: "a.jpg"}},

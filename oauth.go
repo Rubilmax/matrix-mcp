@@ -27,9 +27,11 @@ import (
 )
 
 const (
-	accessTokenTTL  = time.Hour
-	refreshTokenTTL = 60 * 24 * time.Hour
-	authCodeTTL     = 5 * time.Minute
+	accessTokenTTL    = time.Hour
+	refreshTokenTTL   = 60 * 24 * time.Hour
+	authCodeTTL       = 5 * time.Minute
+	registrationTTL   = 24 * time.Hour
+	maxPendingClients = 1024
 )
 
 type OAuth struct {
@@ -42,11 +44,12 @@ type OAuth struct {
 	codes    map[string]*authCode
 	failures int
 	lastFail time.Time
+	checking bool
 }
 
 type authCode struct {
-	clientID, redirectURI, challenge, resource string
-	expires                                    time.Time
+	clientID, redirectURI, challenge string
+	expires                          time.Time
 }
 
 type oauthClient struct {
@@ -61,11 +64,32 @@ type LoginVerifier func(ctx context.Context, user, password string) (bool, error
 func NewOAuth(ctx context.Context, db *dbutil.Database, issuer, account string, verify LoginVerifier) (*OAuth, error) {
 	for _, q := range []string{
 		`CREATE TABLE IF NOT EXISTS mcp_oauth_clients (client_id TEXT PRIMARY KEY, name TEXT NOT NULL, redirect_uris TEXT NOT NULL, created INTEGER NOT NULL)`,
-		`CREATE TABLE IF NOT EXISTS mcp_oauth_tokens (hash TEXT PRIMARY KEY, kind TEXT NOT NULL, client_id TEXT NOT NULL, expires INTEGER NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS mcp_oauth_tokens (hash TEXT PRIMARY KEY, kind TEXT NOT NULL, client_id TEXT NOT NULL, expires INTEGER NOT NULL, family TEXT NOT NULL DEFAULT '')`,
+		`CREATE INDEX IF NOT EXISTS mcp_oauth_clients_pending ON mcp_oauth_clients(created) WHERE created > 0`,
+		`CREATE INDEX IF NOT EXISTS mcp_oauth_tokens_expires ON mcp_oauth_tokens(expires)`,
 	} {
 		if _, err := db.Exec(ctx, q); err != nil {
 			return nil, err
 		}
+	}
+	if err := db.DoTxn(ctx, nil, func(ctx context.Context) error {
+		var hasFamily bool
+		if err := db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pragma_table_info('mcp_oauth_tokens') WHERE name = 'family')`).Scan(&hasFamily); err != nil {
+			return err
+		}
+		if !hasFamily {
+			if _, err := db.Exec(ctx, `ALTER TABLE mcp_oauth_tokens ADD COLUMN family TEXT NOT NULL DEFAULT ''`); err != nil {
+				return err
+			}
+			if _, err := db.Exec(ctx, `UPDATE mcp_oauth_clients SET created = 0`); err != nil {
+				return err
+			}
+		}
+		_, err := db.Exec(ctx, `CREATE INDEX IF NOT EXISTS mcp_oauth_tokens_active_family
+			ON mcp_oauth_tokens(family) WHERE kind IN ('access', 'refresh')`)
+		return err
+	}); err != nil {
+		return nil, err
 	}
 	return &OAuth{db: db, issuer: strings.TrimRight(issuer, "/"), account: account, verify: verify, codes: map[string]*authCode{}}, nil
 }
@@ -130,14 +154,22 @@ func oauthError(w http.ResponseWriter, status int, code, desc string) {
 
 func validRedirectURI(raw string) bool {
 	u, err := url.Parse(raw)
-	if err != nil || u.Fragment != "" || u.Host == "" {
+	if err != nil || strings.Contains(raw, "#") || u.Hostname() == "" || u.User != nil {
 		return false
 	}
 	if u.Scheme == "https" {
 		return true
 	}
-	host := u.Hostname()
+	host := strings.ToLower(u.Hostname())
 	return u.Scheme == "http" && (host == "localhost" || host == "127.0.0.1" || host == "::1")
+}
+
+func validIssuerURL(raw string) bool {
+	if !validRedirectURI(raw) {
+		return false
+	}
+	u, _ := url.Parse(raw)
+	return u.Path == "" && !u.ForceQuery && u.RawQuery == "" && !strings.ContainsAny(raw, "\"\\")
 }
 
 func (o *OAuth) handleRegister(w http.ResponseWriter, r *http.Request) {
@@ -164,8 +196,28 @@ func (o *OAuth) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	c := oauthClient{ID: randomToken(), Name: req.Name, RedirectURIs: req.RedirectURIs}
 	uris, _ := json.Marshal(c.RedirectURIs)
-	if _, err := o.db.Exec(r.Context(), `INSERT INTO mcp_oauth_clients (client_id, name, redirect_uris, created) VALUES ($1, $2, $3, $4)`,
-		c.ID, c.Name, string(uris), time.Now().Unix()); err != nil {
+	now := time.Now()
+	err := o.db.DoTxn(r.Context(), nil, func(ctx context.Context) error {
+		if _, err := o.db.Exec(ctx, `DELETE FROM mcp_oauth_clients WHERE created > 0 AND created < $1`, now.Add(-registrationTTL).Unix()); err != nil {
+			return err
+		}
+		var pending int
+		if err := o.db.QueryRow(ctx, `SELECT count(*) FROM mcp_oauth_clients WHERE created > 0`).Scan(&pending); err != nil {
+			return err
+		}
+		if pending >= maxPendingClients {
+			// A full queue can replace its oldest pending registration without
+			// locking out new registrations until the expiry window elapses.
+			if _, err := o.db.Exec(ctx, `DELETE FROM mcp_oauth_clients WHERE rowid IN
+				(SELECT rowid FROM mcp_oauth_clients WHERE created > 0 ORDER BY created, rowid LIMIT $1)`,
+				pending-maxPendingClients+1); err != nil {
+				return err
+			}
+		}
+		_, err := o.db.Exec(ctx, `INSERT INTO mcp_oauth_clients (client_id, name, redirect_uris, created) VALUES ($1, $2, $3, $4)`, c.ID, c.Name, string(uris), now.Unix())
+		return err
+	})
+	if err != nil {
 		oauthError(w, http.StatusInternalServerError, "server_error", "could not store client")
 		return
 	}
@@ -176,14 +228,15 @@ func (o *OAuth) handleRegister(w http.ResponseWriter, r *http.Request) {
 		"grant_types":                []string{"authorization_code", "refresh_token"},
 		"response_types":             []string{"code"},
 		"token_endpoint_auth_method": "none",
-		"client_id_issued_at":        time.Now().Unix(),
+		"client_id_issued_at":        now.Unix(),
 	})
 }
 
 func (o *OAuth) getClient(ctx context.Context, clientID string) (*oauthClient, error) {
 	var c oauthClient
 	var uris string
-	err := o.db.QueryRow(ctx, `SELECT client_id, name, redirect_uris FROM mcp_oauth_clients WHERE client_id = $1`, clientID).Scan(&c.ID, &c.Name, &uris)
+	err := o.db.QueryRow(ctx, `SELECT client_id, name, redirect_uris FROM mcp_oauth_clients WHERE client_id = $1 AND (created = 0 OR created >= $2)`,
+		clientID, time.Now().Add(-registrationTTL).Unix()).Scan(&c.ID, &c.Name, &uris)
 	if err != nil {
 		return nil, err
 	}
@@ -193,20 +246,20 @@ func (o *OAuth) getClient(ctx context.Context, clientID string) (*oauthClient, e
 
 // authRequest holds the validated parameters of an authorization request.
 type authRequest struct {
-	Client                                                   *oauthClient
-	ClientID, RedirectURI, State, Challenge, Resource, Scope string
-	RedirectHost                                             string
-	Account                                                  string
-	Error                                                    string
+	Client                                            *oauthClient
+	ClientID, RedirectURI, State, Challenge, Resource string
+	RedirectHost                                      string
+	Account                                           string
+	Error                                             string
+	CSRF                                              string
 }
 
-func (o *OAuth) parseAuthRequest(r *http.Request) (*authRequest, error) {
-	v := r.Form
+func (o *OAuth) parseAuthRequest(ctx context.Context, v url.Values) (*authRequest, error) {
 	ar := &authRequest{
 		ClientID: v.Get("client_id"), RedirectURI: v.Get("redirect_uri"), State: v.Get("state"),
-		Challenge: v.Get("code_challenge"), Resource: v.Get("resource"), Scope: v.Get("scope"),
+		Challenge: v.Get("code_challenge"), Resource: v.Get("resource"),
 	}
-	c, err := o.getClient(r.Context(), ar.ClientID)
+	c, err := o.getClient(ctx, ar.ClientID)
 	if err != nil {
 		return nil, errors.New("unknown client_id; the client must register first")
 	}
@@ -218,7 +271,7 @@ func (o *OAuth) parseAuthRequest(r *http.Request) (*authRequest, error) {
 			matched = true
 		}
 	}
-	if !matched {
+	if !matched || !validRedirectURI(ar.RedirectURI) {
 		return nil, errors.New("redirect_uri does not match the registered client")
 	}
 	if u, err := url.Parse(ar.RedirectURI); err == nil {
@@ -227,7 +280,26 @@ func (o *OAuth) parseAuthRequest(r *http.Request) (*authRequest, error) {
 	return ar, nil
 }
 
+func (o *OAuth) validResource(resource string) bool {
+	return resource == "" || resource == o.issuer+"/mcp"
+}
+
+func (o *OAuth) validateAuthRequest(w http.ResponseWriter, r *http.Request, ar *authRequest, v url.Values) bool {
+	challenge, err := base64.RawURLEncoding.Strict().DecodeString(ar.Challenge)
+	if len(ar.Challenge) != 43 || len(challenge) != sha256.Size || err != nil || v.Get("code_challenge_method") != "S256" {
+		redirectWithError(w, r, ar, "invalid_request", "PKCE with S256 is required")
+		return false
+	}
+	if !o.validResource(ar.Resource) || len(v["resource"]) > 1 {
+		redirectWithError(w, r, ar, "invalid_target", "resource must identify this MCP server")
+		return false
+	}
+	return true
+}
+
 func redirectWithError(w http.ResponseWriter, r *http.Request, ar *authRequest, code, desc string) {
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Cache-Control", "no-store")
 	u, _ := url.Parse(ar.RedirectURI)
 	q := u.Query()
 	q.Set("error", code)
@@ -240,8 +312,11 @@ func redirectWithError(w http.ResponseWriter, r *http.Request, ar *authRequest, 
 }
 
 func (o *OAuth) handleAuthorizeForm(w http.ResponseWriter, r *http.Request) {
-	_ = r.ParseForm()
-	ar, err := o.parseAuthRequest(r)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	ar, err := o.parseAuthRequest(r.Context(), r.Form)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -250,27 +325,42 @@ func (o *OAuth) handleAuthorizeForm(w http.ResponseWriter, r *http.Request) {
 		redirectWithError(w, r, ar, "unsupported_response_type", "only code is supported")
 		return
 	}
-	if ar.Challenge == "" || r.Form.Get("code_challenge_method") != "S256" {
-		redirectWithError(w, r, ar, "invalid_request", "PKCE with S256 is required")
+	if !o.validateAuthRequest(w, r, ar, r.Form) {
 		return
 	}
-	renderConsent(w, ar)
+	name, secure := o.csrfCookie()
+	if cookie, err := r.Cookie(name); err == nil && len(cookie.Value) == 43 {
+		ar.CSRF = cookie.Value
+	} else {
+		ar.CSRF = randomToken()
+		http.SetCookie(w, &http.Cookie{Name: name, Value: ar.CSRF, Path: "/", HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode})
+	}
+	renderConsent(w, ar, http.StatusOK)
+}
+
+func (o *OAuth) csrfCookie() (name string, secure bool) {
+	if strings.HasPrefix(o.issuer, "https://") {
+		return "__Host-matrix-mcp-csrf", true
+	}
+	return "matrix-mcp-csrf", false
 }
 
 // checkLogin verifies credentials with a global backoff after repeated failures.
 func (o *OAuth) checkLogin(ctx context.Context, user, pw string) (bool, string) {
-	o.mu.Lock()
-	if o.failures >= 5 && time.Since(o.lastFail) < 10*time.Second {
-		o.mu.Unlock()
-		return false, "Too many failed attempts, wait a few seconds."
-	}
-	o.mu.Unlock()
 	if strings.TrimSpace(user) == "" || pw == "" {
 		return false, "Enter your Matrix username and password."
 	}
+	o.mu.Lock()
+	if o.checking || o.failures >= 5 && time.Since(o.lastFail) < 10*time.Second {
+		o.mu.Unlock()
+		return false, "Wait a few seconds before trying again."
+	}
+	o.checking = true
+	o.mu.Unlock()
 	ok, err := o.verify(ctx, user, pw)
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	o.checking = false
 	if ok {
 		o.failures = 0
 		return true, ""
@@ -278,7 +368,7 @@ func (o *OAuth) checkLogin(ctx context.Context, user, pw string) (bool, string) 
 	o.failures++
 	o.lastFail = time.Now()
 	if err != nil {
-		return false, "Could not check the login with the homeserver: " + err.Error()
+		return false, "Could not check the login with the homeserver. Try again later."
 	}
 	return false, "Wrong username or password."
 }
@@ -289,24 +379,34 @@ func (o *OAuth) handleAuthorizeSubmit(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	ar, err := o.parseAuthRequest(r)
+	name, _ := o.csrfCookie()
+	cookie, cookieErr := r.Cookie(name)
+	csrf := r.PostForm.Get("csrf")
+	if cookieErr != nil || len(csrf) != 43 || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(csrf)) != 1 {
+		http.Error(w, "missing or invalid consent session", http.StatusForbidden)
+		return
+	}
+	ar, err := o.parseAuthRequest(r.Context(), r.PostForm)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if ar.Challenge == "" {
-		redirectWithError(w, r, ar, "invalid_request", "PKCE with S256 is required")
+	if !o.validateAuthRequest(w, r, ar, r.PostForm) {
 		return
 	}
-	if r.PostForm.Get("action") == "deny" {
+	switch r.PostForm.Get("action") {
+	case "deny":
 		redirectWithError(w, r, ar, "access_denied", "the user denied access")
+		return
+	case "allow":
+	default:
+		http.Error(w, "invalid consent action", http.StatusBadRequest)
 		return
 	}
 	if ok, msg := o.checkLogin(r.Context(), r.PostForm.Get("username"), r.PostForm.Get("password")); !ok {
-		time.Sleep(time.Second)
+		ar.CSRF = csrf
 		ar.Error = msg
-		w.WriteHeader(http.StatusUnauthorized)
-		renderConsent(w, ar)
+		renderConsent(w, ar, http.StatusUnauthorized)
 		return
 	}
 	code := randomToken()
@@ -317,7 +417,7 @@ func (o *OAuth) handleAuthorizeSubmit(w http.ResponseWriter, r *http.Request) {
 			delete(o.codes, k)
 		}
 	}
-	o.codes[hashToken(code)] = &authCode{clientID: ar.ClientID, redirectURI: ar.RedirectURI, challenge: ar.Challenge, resource: ar.Resource, expires: now.Add(authCodeTTL)}
+	o.codes[hashToken(code)] = &authCode{clientID: ar.ClientID, redirectURI: ar.RedirectURI, challenge: ar.Challenge, expires: now.Add(authCodeTTL)}
 	o.mu.Unlock()
 	u, _ := url.Parse(ar.RedirectURI)
 	q := u.Query()
@@ -327,6 +427,8 @@ func (o *OAuth) handleAuthorizeSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	q.Set("iss", o.issuer)
 	u.RawQuery = q.Encode()
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Cache-Control", "no-store")
 	http.Redirect(w, r, u.String(), http.StatusFound)
 }
 
@@ -337,6 +439,10 @@ func (o *OAuth) handleToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f := r.PostForm
+	if !o.validResource(f.Get("resource")) || len(f["resource"]) > 1 {
+		oauthError(w, http.StatusBadRequest, "invalid_target", "resource must identify this MCP server")
+		return
+	}
 	clientID := f.Get("client_id")
 	if clientID == "" {
 		clientID, _, _ = r.BasicAuth()
@@ -356,41 +462,101 @@ func (o *OAuth) handleToken(w http.ResponseWriter, r *http.Request) {
 			oauthError(w, http.StatusBadRequest, "invalid_grant", "client_id or redirect_uri mismatch")
 			return
 		}
-		sum := sha256.Sum256([]byte(f.Get("code_verifier")))
-		if subtle.ConstantTimeCompare([]byte(base64.RawURLEncoding.EncodeToString(sum[:])), []byte(c.challenge)) != 1 {
+		verifier := f.Get("code_verifier")
+		sum := sha256.Sum256([]byte(verifier))
+		if !validVerifier(verifier) || subtle.ConstantTimeCompare([]byte(base64.RawURLEncoding.EncodeToString(sum[:])), []byte(c.challenge)) != 1 {
 			oauthError(w, http.StatusBadRequest, "invalid_grant", "PKCE verification failed")
 			return
 		}
-		o.issueTokens(w, r.Context(), clientID)
+		o.issueTokens(w, r.Context(), clientID, "")
 	case "refresh_token":
-		hash := hashToken(f.Get("refresh_token"))
-		var owner string
-		var expires int64
-		err := o.db.QueryRow(r.Context(), `SELECT client_id, expires FROM mcp_oauth_tokens WHERE hash = $1 AND kind = 'refresh'`, hash).Scan(&owner, &expires)
-		if err != nil || owner != clientID || time.Now().Unix() > expires {
+		refresh := f.Get("refresh_token")
+		if len(refresh) != 43 || clientID == "" {
 			oauthError(w, http.StatusBadRequest, "invalid_grant", "refresh token is invalid or expired")
 			return
 		}
-		_, _ = o.db.Exec(r.Context(), `DELETE FROM mcp_oauth_tokens WHERE hash = $1`, hash) // rotate
-		o.issueTokens(w, r.Context(), clientID)
+		o.issueTokens(w, r.Context(), clientID, hashToken(refresh))
 	default:
 		oauthError(w, http.StatusBadRequest, "unsupported_grant_type", "use authorization_code or refresh_token")
 	}
 }
 
-func (o *OAuth) issueTokens(w http.ResponseWriter, ctx context.Context, clientID string) {
+func validVerifier(verifier string) bool {
+	if len(verifier) < 43 || len(verifier) > 128 {
+		return false
+	}
+	for _, c := range verifier {
+		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || strings.ContainsRune("-._~", c)) {
+			return false
+		}
+	}
+	return true
+}
+
+var errInvalidRefresh = errors.New("refresh token is invalid or expired")
+var errInvalidRegistration = errors.New("client registration is invalid or expired")
+
+func (o *OAuth) issueTokens(w http.ResponseWriter, ctx context.Context, clientID, refreshHash string) {
 	access, refresh := randomToken(), randomToken()
-	now := time.Now()
+	replayed := false
 	err := o.db.DoTxn(ctx, nil, func(ctx context.Context) error {
-		if _, err := o.db.Exec(ctx, `DELETE FROM mcp_oauth_tokens WHERE expires < $1`, now.Unix()); err != nil {
+		now := time.Now()
+		family := ""
+		if refreshHash != "" {
+			var kind string
+			err := o.db.QueryRow(ctx, `SELECT kind, family FROM mcp_oauth_tokens WHERE hash = $1 AND client_id = $2 AND expires > $3 AND kind IN ('refresh', 'spent')`,
+				refreshHash, clientID, now.Unix()).Scan(&kind, &family)
+			if errors.Is(err, sql.ErrNoRows) {
+				return errInvalidRefresh
+			}
+			if err != nil {
+				return err
+			}
+			if kind == "spent" {
+				replayed = true
+				_, err := o.db.Exec(ctx, `DELETE FROM mcp_oauth_tokens WHERE family = $1 AND kind IN ('access', 'refresh')`, family)
+				return err
+			}
+			if family == "" {
+				family = randomToken()
+			}
+			if _, err = o.db.Exec(ctx, `UPDATE mcp_oauth_tokens SET kind = 'spent', family = $2 WHERE hash = $1`, refreshHash, family); err != nil {
+				return err
+			}
+		} else {
+			family = randomToken()
+			res, err := o.db.Exec(ctx, `UPDATE mcp_oauth_clients SET created = 0 WHERE client_id = $1 AND (created = 0 OR created >= $2)`,
+				clientID, now.Add(-registrationTTL).Unix())
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				return errInvalidRegistration
+			}
+		}
+		if _, err := o.db.Exec(ctx, `DELETE FROM mcp_oauth_tokens WHERE expires <= $1`, now.Unix()); err != nil {
 			return err
 		}
-		if _, err := o.db.Exec(ctx, `INSERT INTO mcp_oauth_tokens (hash, kind, client_id, expires) VALUES ($1, 'access', $2, $3)`, hashToken(access), clientID, now.Add(accessTokenTTL).Unix()); err != nil {
+		if _, err := o.db.Exec(ctx, `INSERT INTO mcp_oauth_tokens (hash, kind, client_id, expires, family) VALUES ($1, 'access', $2, $3, $4)`,
+			hashToken(access), clientID, now.Add(accessTokenTTL).Unix(), family); err != nil {
 			return err
 		}
-		_, err := o.db.Exec(ctx, `INSERT INTO mcp_oauth_tokens (hash, kind, client_id, expires) VALUES ($1, 'refresh', $2, $3)`, hashToken(refresh), clientID, now.Add(refreshTokenTTL).Unix())
+		_, err := o.db.Exec(ctx, `INSERT INTO mcp_oauth_tokens (hash, kind, client_id, expires, family) VALUES ($1, 'refresh', $2, $3, $4)`,
+			hashToken(refresh), clientID, now.Add(refreshTokenTTL).Unix(), family)
 		return err
 	})
+	if errors.Is(err, errInvalidRefresh) || err == nil && replayed {
+		oauthError(w, http.StatusBadRequest, "invalid_grant", errInvalidRefresh.Error())
+		return
+	}
+	if errors.Is(err, errInvalidRegistration) {
+		oauthError(w, http.StatusBadRequest, "invalid_grant", errInvalidRegistration.Error())
+		return
+	}
 	if err != nil {
 		oauthError(w, http.StatusInternalServerError, "server_error", "could not issue tokens")
 		return
@@ -406,12 +572,12 @@ func (o *OAuth) issueTokens(w http.ResponseWriter, ctx context.Context, clientID
 
 // ValidAccessToken reports whether token is an unexpired OAuth access token.
 func (o *OAuth) ValidAccessToken(ctx context.Context, token string) bool {
-	var expires int64
-	err := o.db.QueryRow(ctx, `SELECT expires FROM mcp_oauth_tokens WHERE hash = $1 AND kind = 'access'`, hashToken(token)).Scan(&expires)
-	if errors.Is(err, sql.ErrNoRows) || err != nil {
+	if len(token) != 43 {
 		return false
 	}
-	return time.Now().Unix() <= expires
+	var expires int64
+	err := o.db.QueryRow(ctx, `SELECT expires FROM mcp_oauth_tokens WHERE hash = $1 AND kind = 'access'`, hashToken(token)).Scan(&expires)
+	return err == nil && time.Now().Unix() < expires
 }
 
 var consentTmpl = template.Must(template.New("consent").Parse(`<!doctype html>
@@ -433,17 +599,20 @@ button.primary{background:var(--accent);border-color:var(--accent);color:#fff}.e
 <form method="post" action="/authorize">
 <input type="hidden" name="client_id" value="{{.ClientID}}"><input type="hidden" name="redirect_uri" value="{{.RedirectURI}}">
 <input type="hidden" name="state" value="{{.State}}"><input type="hidden" name="code_challenge" value="{{.Challenge}}">
-<input type="hidden" name="resource" value="{{.Resource}}"><input type="hidden" name="scope" value="{{.Scope}}">
+<input type="hidden" name="code_challenge_method" value="S256"><input type="hidden" name="csrf" value="{{.CSRF}}">
+<input type="hidden" name="resource" value="{{.Resource}}">
 <p>Sign in with the Matrix account <b>{{.Account}}</b>.</p>
 <input name="username" placeholder="Username" value="{{.Account}}" autocomplete="username" autocapitalize="none" spellcheck="false">
 <input type="password" name="password" placeholder="Matrix password" autocomplete="current-password" autofocus>
 <div class="row"><button class="primary" name="action" value="allow">Allow</button><button name="action" value="deny">Deny</button></div>
 </form></main></body></html>`))
 
-func renderConsent(w http.ResponseWriter, ar *authRequest) {
+func renderConsent(w http.ResponseWriter, ar *authRequest, status int) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https: http://localhost:* http://127.0.0.1:*")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' https: http://localhost:* http://127.0.0.1:* http://[::1]:*")
+	w.WriteHeader(status)
 	_ = consentTmpl.Execute(w, ar)
 }
