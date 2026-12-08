@@ -25,11 +25,7 @@ const allowedRoom id.RoomID = "!allowed:example.test"
 const excludedRoom id.RoomID = "!excluded:example.test"
 
 func TestBridgePolicyConfig(t *testing.T) {
-	t.Setenv("MATRIX_USER_ID", "@me:example.test")
-	t.Setenv("MATRIX_PASSWORD", "test-password")
-	t.Setenv("MATRIX_ACCESS_TOKEN", "")
-	t.Setenv("PICKLE_KEY", "test-pickle")
-	t.Setenv("MCP_BEARER_TOKEN", "test-bearer-value-for-the-mcp-only")
+	setOAuthConfig(t)
 	t.Setenv("EXCLUDED_ROOM_IDS", excludedRoom.String())
 	t.Setenv("BRIDGE_BOT_USER_IDS", "@custom:example.test, @other:example.test")
 	t.Setenv("BRIDGE_COMMAND_PREFIXES", "/BrIdGe, +command")
