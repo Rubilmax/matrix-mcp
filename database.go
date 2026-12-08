@@ -52,10 +52,14 @@ func sqliteFileURI(path string, query url.Values) string {
 // openDatabase opens matrix-mcp.db and reports whether it was empty, so the
 // caller can tell a new store from one left behind by a failed start.
 func openDatabase(ctx context.Context, cfg Config) (_ *dbutil.Database, fresh bool, err error) {
+	return openNamedDatabase(ctx, cfg, "matrix-mcp.db")
+}
+
+func openNamedDatabase(ctx context.Context, cfg Config, name string) (_ *dbutil.Database, fresh bool, err error) {
 	if err := validateDatabaseKey(cfg.DBEncryption, cfg.DBKey, cfg.PickleKey); err != nil {
 		return nil, false, err
 	}
-	path, err := filepath.Abs(filepath.Join(cfg.DataDir, "matrix-mcp.db"))
+	path, err := filepath.Abs(filepath.Join(cfg.DataDir, name))
 	if err != nil {
 		return nil, false, err
 	}

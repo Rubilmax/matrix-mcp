@@ -2,12 +2,12 @@ package main
 
 import (
 	"context"
-	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -25,14 +25,10 @@ const version = "0.1.0"
 
 type Config struct {
 	Homeserver            string
-	UserID                string
-	Password              string
-	AccessToken           string
-	RecoveryKey           string
+	ServerName            string
 	PickleKey             string
 	DBEncryption          string
 	DBKey                 string
-	BearerToken           string
 	DataDir               string
 	ListenAddr            string
 	DeviceName            string
@@ -52,15 +48,11 @@ func env(key, def string) string {
 
 func loadConfig() (Config, error) {
 	cfg := Config{
-		Homeserver:   env("MATRIX_HOMESERVER", "http://matrix-synapse:8008"),
-		UserID:       env("MATRIX_USER_ID", ""),
-		Password:     os.Getenv("MATRIX_PASSWORD"),
-		AccessToken:  env("MATRIX_ACCESS_TOKEN", ""),
-		RecoveryKey:  strings.TrimSpace(os.Getenv("MATRIX_RECOVERY_KEY")),
+		Homeserver:   env("MATRIX_HOMESERVER", ""),
+		ServerName:   env("MATRIX_SERVER_NAME", ""),
 		PickleKey:    os.Getenv("PICKLE_KEY"),
-		DBEncryption: env("DATABASE_ENCRYPTION", ""),
+		DBEncryption: env("DATABASE_ENCRYPTION", "required"),
 		DBKey:        os.Getenv("DATABASE_KEY"),
-		BearerToken:  os.Getenv("MCP_BEARER_TOKEN"),
 		DataDir:      env("DATA_DIR", "/data"),
 		ListenAddr:   env("LISTEN_ADDR", ":8080"),
 		DeviceName:   env("DEVICE_NAME", "Matrix MCP"),
@@ -80,57 +72,28 @@ func loadConfig() (Config, error) {
 		return cfg, err
 	}
 	cfg.BackfillPerRoom, _ = strconv.Atoi(env("BACKFILL_PER_ROOM", "200"))
-	var missing []string
-	for name, v := range map[string]string{
-		"MATRIX_USER_ID": cfg.UserID,
-		"PICKLE_KEY":     cfg.PickleKey, "MCP_BEARER_TOKEN": cfg.BearerToken,
+	for _, setting := range []struct{ name, value string }{
+		{"MATRIX_HOMESERVER", cfg.Homeserver}, {"MATRIX_SERVER_NAME", cfg.ServerName},
+		{"PUBLIC_URL", cfg.PublicURL}, {"PICKLE_KEY", cfg.PickleKey},
 	} {
-		if v == "" {
-			missing = append(missing, name)
+		if setting.value == "" {
+			return cfg, fmt.Errorf("%s is required", setting.name)
 		}
 	}
-	if len(missing) > 0 {
-		return cfg, errors.New("missing required env: " + strings.Join(missing, ", "))
+	if !validIssuerURL(cfg.PublicURL) {
+		return cfg, errors.New("PUBLIC_URL must be an HTTPS origin or an HTTP loopback origin")
 	}
-	if (cfg.Password == "") == (cfg.AccessToken == "") {
-		return cfg, errors.New("set exactly one of MATRIX_PASSWORD or MATRIX_ACCESS_TOKEN")
+	homeserver, err := url.Parse(cfg.Homeserver)
+	if err != nil || !publicHTTPURL(homeserver) || homeserver.ForceQuery || homeserver.RawQuery != "" || strings.Contains(cfg.Homeserver, "#") {
+		return cfg, errors.New("MATRIX_HOMESERVER must be an HTTP(S) base URL")
+	}
+	if strings.ContainsAny(cfg.ServerName, " /@?#\\\t\r\n") {
+		return cfg, errors.New("invalid MATRIX_SERVER_NAME")
 	}
 	if err := validateDatabaseKey(cfg.DBEncryption, cfg.DBKey, cfg.PickleKey); err != nil {
 		return cfg, err
 	}
-	if len(cfg.BearerToken) < 32 {
-		return cfg, errors.New("MCP_BEARER_TOKEN must be at least 32 characters")
-	}
-	if cfg.PublicURL != "" && !validIssuerURL(cfg.PublicURL) {
-		return cfg, errors.New("PUBLIC_URL must be an HTTPS origin or an HTTP loopback origin")
-	}
-	if cfg.AccessToken != "" {
-		if cfg.PublicURL != "" {
-			return cfg, errors.New("PUBLIC_URL requires MATRIX_PASSWORD for MCP OAuth; use MCP bearer authentication with MATRIX_ACCESS_TOKEN")
-		}
-		if cfg.AccessToken == cfg.BearerToken {
-			return cfg, errors.New("MATRIX_ACCESS_TOKEN and MCP_BEARER_TOKEN must be different")
-		}
-	}
 	return cfg, nil
-}
-
-// requireAuth accepts the static MCP_BEARER_TOKEN or, when OAuth is enabled, an OAuth access token.
-func requireAuth(token string, oauth *OAuth, next http.Handler) http.Handler {
-	want := []byte(token)
-	challenge := `Bearer realm="matrix-mcp"`
-	if oauth != nil {
-		challenge = `Bearer realm="matrix-mcp", resource_metadata="` + oauth.resourceMetadataURL() + `"`
-	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if ok && (subtle.ConstantTimeCompare([]byte(got), want) == 1 || oauth != nil && oauth.ValidAccessToken(r.Context(), got)) {
-			next.ServeHTTP(w, r)
-			return
-		}
-		w.Header().Set("WWW-Authenticate", challenge)
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-	})
 }
 
 func main() {
@@ -152,61 +115,59 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	app, err := NewApp(ctx, cfg, log)
-	if err != nil {
-		log.Fatal().Err(err).Msg("failed to start Matrix client")
+	if err = os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		log.Fatal().Err(err).Msg("could not create data directory")
 	}
-	go app.Run(ctx)
+	db, _, err := openNamedDatabase(ctx, cfg, "oauth.db")
+	if err != nil {
+		log.Fatal().Err(err).Msg("could not open OAuth database")
+	}
+	defer db.Close()
+	accounts, err := newAccounts(ctx, cfg, db, log)
+	if err != nil {
+		log.Fatal().Err(err).Msg("could not initialize Matrix sessions")
+	}
+	oauth, err := NewOAuth(ctx, accounts, cfg.PublicURL)
+	if err != nil {
+		log.Fatal().Err(err).Msg("could not initialize OAuth")
+	}
+	mux := oauth.Handler()
+	httpServer := &http.Server{
+		Addr: cfg.ListenAddr, Handler: mux, ReadHeaderTimeout: 15 * time.Second,
+		ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10,
+	}
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := httpServer.Shutdown(shutdownCtx); err != nil {
+			_ = httpServer.Close()
+		}
+	}()
+	log.Info().Str("addr", cfg.ListenAddr).Str("issuer", cfg.PublicURL).Msg("MCP server listening on /mcp")
+	err = httpServer.ListenAndServe()
+	stop()
+	<-shutdownDone
+	accounts.Close()
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Error().Err(err).Msg("HTTP server failed")
+		_ = db.Close()
+		os.Exit(1)
+	}
+}
 
-	instructions := fmt.Sprintf(serverInstructions, cfg.UserID)
-	if len(cfg.ExcludedRoomIDs) == 0 {
+func newMCPHandler(app *App) http.Handler {
+	instructions := fmt.Sprintf(serverInstructions, app.cli.UserID)
+	if len(app.cfg.ExcludedRoomIDs) == 0 {
 		instructions += "\n- Use bridge_command to talk to a bridge bot (e.g. network \"messenger\", command \"help\", \"list-logins\", \"start-chat <id>\")."
 	}
 	server := mcp.NewServer(&mcp.Implementation{Name: "matrix-mcp", Title: "Matrix", Version: version}, &mcp.ServerOptions{
 		Instructions: instructions,
 	})
 	registerTools(server, app)
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		if !app.ready.Load() {
-			http.Error(w, "starting", http.StatusServiceUnavailable)
-			return
-		}
-		_, _ = w.Write([]byte("ok"))
-	})
-	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true})
-	var oauth *OAuth
-	if cfg.PublicURL != "" {
-		if oauth, err = NewOAuth(ctx, app.db, cfg.PublicURL, app.cli.UserID.String(), app.verifyLogin); err != nil {
-			log.Fatal().Err(err).Msg("failed to set up OAuth")
-		}
-		oauth.Register(mux)
-		log.Info().Str("issuer", cfg.PublicURL).Msg("OAuth enabled for custom connectors")
-	}
-	originProtection := http.NewCrossOriginProtection()
-	if cfg.PublicURL != "" {
-		if err := originProtection.AddTrustedOrigin(cfg.PublicURL); err != nil {
-			log.Fatal().Err(err).Msg("invalid public MCP origin")
-		}
-	}
-	mux.Handle("/mcp", originProtection.Handler(requireAuth(cfg.BearerToken, oauth, mcpHandler)))
-
-	httpServer := &http.Server{
-		Addr: cfg.ListenAddr, Handler: mux, ReadHeaderTimeout: 15 * time.Second,
-		ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10,
-	}
-	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = httpServer.Shutdown(shutdownCtx)
-	}()
-	log.Info().Str("addr", cfg.ListenAddr).Msg("MCP server listening on /mcp")
-	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatal().Err(err).Msg("HTTP server failed")
-	}
-	app.Close()
+	return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true})
 }
 
 func healthcheck() error {

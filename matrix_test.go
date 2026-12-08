@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -18,6 +19,10 @@ import (
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/id"
 )
+
+func testMatrixSession(user, device, token string) matrixSession {
+	return matrixSession{matrixIdentity: matrixIdentity{id.UserID(user), id.DeviceID(device)}, AccessToken: token}
+}
 
 func TestNewAppWithMatrixAccessToken(t *testing.T) {
 	const user = "@bot:example.test"
@@ -79,15 +84,16 @@ func TestNewAppWithMatrixAccessToken(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	cfg := Config{Homeserver: server.URL, UserID: user, PickleKey: "test-pickle", DataDir: t.TempDir(), AccessToken: "test-rejected-upload"}
-	if app, err := NewApp(t.Context(), cfg, zerolog.Nop()); err == nil {
+	cfg := Config{Homeserver: server.URL, ServerName: "example.test", PickleKey: "test-pickle", DataDir: t.TempDir()}
+	session := testMatrixSession(user, device, "test-rejected-upload")
+	if app, err := NewApp(t.Context(), cfg, session, context.Background(), zerolog.Nop()); err == nil {
 		app.Close()
 		t.Fatal("application accepted a failed key upload")
 	} else if !strings.Contains(err.Error(), "failed to share keys") {
 		t.Fatalf("expected key upload to fail, got %v", err)
 	}
-	cfg.UserID, cfg.AccessToken = "@other:example.test", "test-other-account"
-	if app, err := NewApp(t.Context(), cfg, zerolog.Nop()); err == nil {
+	session = testMatrixSession("@other:example.test", device, "test-other-account")
+	if app, err := NewApp(t.Context(), cfg, session, context.Background(), zerolog.Nop()); err == nil {
 		app.Close()
 		t.Fatal("application reused the crypto store for a different user")
 	} else if !strings.Contains(err.Error(), "store belongs to a different Matrix account or device") {
@@ -98,13 +104,13 @@ func TestNewAppWithMatrixAccessToken(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		dirName = "with#fragment%25"
 	}
-	cfg.UserID, cfg.DataDir = user, filepath.Join(t.TempDir(), dirName)
+	session.User, cfg.DataDir = user, filepath.Join(t.TempDir(), dirName)
 	if err := os.Mkdir(cfg.DataDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	for _, token := range []string{"test-original-session", "test-renewed-session"} {
-		cfg.AccessToken = token
-		app, err := NewApp(t.Context(), cfg, zerolog.Nop())
+		session.AccessToken = token
+		app, err := NewApp(t.Context(), cfg, session, context.Background(), zerolog.Nop())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -113,8 +119,8 @@ func TestNewAppWithMatrixAccessToken(t *testing.T) {
 		}
 		app.Close()
 	}
-	cfg.AccessToken = "test-other-device"
-	if app, err := NewApp(t.Context(), cfg, zerolog.Nop()); err == nil {
+	session.Device, session.AccessToken = "OTHERDEVICE", "test-other-device"
+	if app, err := NewApp(t.Context(), cfg, session, context.Background(), zerolog.Nop()); err == nil {
 		app.Close()
 		t.Fatal("application reused the crypto store for a different device")
 	} else if !strings.Contains(err.Error(), "store belongs to a different Matrix account or device") {
@@ -130,108 +136,15 @@ func TestNewAppWithMatrixAccessToken(t *testing.T) {
 	}
 }
 
-func TestMatrixAccessTokenLegacyPasswordStore(t *testing.T) {
-	const user = "@bot:example.test"
-	const passDevice = "PASSDEVICE"
-	var mu sync.Mutex
-	var keys *mautrix.DeviceKeys
-	var uploads int
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		defer mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		if r.Method == http.MethodPost && r.URL.Path == "/_matrix/client/v3/login" {
-			_ = json.NewEncoder(w).Encode(mautrix.RespLogin{
-				UserID:      user,
-				DeviceID:    passDevice,
-				AccessToken: "test-password-session",
-			})
-			return
-		}
-		var deviceID id.DeviceID = passDevice
-		switch r.Header.Get("Authorization") {
-		case "Bearer test-password-session", "Bearer test-same-device-token":
-		case "Bearer test-other-device-token":
-			deviceID = "OTHERDEVICE"
-		default:
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = io.WriteString(w, `{"errcode":"M_UNKNOWN_TOKEN"}`)
-			return
-		}
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/_matrix/client/v3/account/whoami":
-			_ = json.NewEncoder(w).Encode(mautrix.RespWhoami{UserID: user, DeviceID: deviceID})
-		case r.Method == http.MethodPost && r.URL.Path == "/_matrix/client/v3/keys/query":
-			resp := mautrix.RespQueryKeys{DeviceKeys: map[id.UserID]map[id.DeviceID]mautrix.DeviceKeys{}}
-			if keys != nil {
-				resp.DeviceKeys[user] = map[id.DeviceID]mautrix.DeviceKeys{passDevice: *keys}
-			}
-			_ = json.NewEncoder(w).Encode(resp)
-		case r.Method == http.MethodPost && r.URL.Path == "/_matrix/client/v3/keys/upload":
-			var upload mautrix.ReqUploadKeys
-			if err := json.NewDecoder(r.Body).Decode(&upload); err != nil || upload.DeviceKeys == nil {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			keys = upload.DeviceKeys
-			uploads++
-			_, _ = io.WriteString(w, `{"one_time_key_counts":{"signed_curve25519":50}}`)
-		default:
-			t.Errorf("unexpected Matrix request %s %s", r.Method, r.URL.Path)
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	t.Cleanup(server.Close)
-
-	dataDir := t.TempDir()
-	app, err := NewApp(t.Context(), Config{
-		Homeserver: server.URL, UserID: user, Password: "test-password", PickleKey: "test-pickle", DataDir: dataDir,
-	}, zerolog.Nop())
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Simulate a pre-existing password-mode database created before identity bindings existed.
-	if _, err := app.db.Exec(t.Context(), `DELETE FROM mcp_kv WHERE key IN ('matrix_user_id', 'matrix_device_id')`); err != nil {
-		t.Fatal(err)
-	}
-	app.Close()
-
-	// Opening the legacy store with a different device must fail without corrupting it.
-	if app, err := NewApp(t.Context(), Config{
-		Homeserver: server.URL, UserID: user, AccessToken: "test-other-device-token", PickleKey: "test-pickle", DataDir: dataDir,
-	}, zerolog.Nop()); err == nil {
-		app.Close()
-		t.Fatal("application accepted a different device against an existing password-mode store")
-	} else if !strings.Contains(err.Error(), "mismatching device ID") {
-		t.Fatalf("expected mismatching device ID error, got %v", err)
-	}
-
-	// Opening the same store with a token for the same device reuses the crypto store seamlessly.
-	app, err = NewApp(t.Context(), Config{
-		Homeserver: server.URL, UserID: user, AccessToken: "test-same-device-token", PickleKey: "test-pickle", DataDir: dataDir,
-	}, zerolog.Nop())
-	if err != nil {
-		t.Fatal(err)
-	}
-	app.Close()
-
-	mu.Lock()
-	defer mu.Unlock()
-	if uploads != 1 {
-		t.Errorf("expected one key upload across password and same-device token starts, got %d", uploads)
-	}
-}
-
 func TestMatrixTokenIdentityValidation(t *testing.T) {
 	for _, tc := range []struct {
 		name, response, wantError string
 		status                    int
 	}{
-		{name: "different user", response: `{"user_id":"@other:example.test","device_id":"DEVICE"}`, status: 200, wantError: "does not belong"},
-		{name: "no device", response: `{"user_id":"@bot:example.test"}`, status: 200, wantError: "associated with a device"},
-		{name: "empty response", response: `null`, status: 200, wantError: "does not belong"},
-		{name: "invalid token", response: `{"errcode":"M_UNKNOWN_TOKEN"}`, status: 401, wantError: "verify Matrix session"},
+		{name: "different user", response: `{"user_id":"@other:example.test","device_id":"DEVICE"}`, status: 200, wantError: "session revoked"},
+		{name: "no device", response: `{"user_id":"@bot:example.test"}`, status: 200, wantError: "session revoked"},
+		{name: "empty response", response: `null`, status: 200, wantError: "session revoked"},
+		{name: "invalid token", response: `{"errcode":"M_UNKNOWN_TOKEN"}`, status: 401, wantError: "session revoked"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -240,9 +153,8 @@ func TestMatrixTokenIdentityValidation(t *testing.T) {
 				_, _ = io.WriteString(w, tc.response)
 			}))
 			t.Cleanup(server.Close)
-			_, err := newMatrixClient(t.Context(), Config{
-				Homeserver: server.URL, UserID: "@bot:example.test", AccessToken: "test-session",
-			})
+			_, err := verifyMatrixSession(t.Context(), Config{Homeserver: server.URL, ServerName: "example.test"},
+				testMatrixSession("@bot:example.test", "MCPDEVICE", "test-session"))
 			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
 				t.Fatalf("expected error containing %q, got %v", tc.wantError, err)
 			}
@@ -297,11 +209,12 @@ func newFakeHomeserver(t *testing.T, user id.UserID, device id.DeviceID) (server
 func TestFailedStartDoesNotCreateDatabase(t *testing.T) {
 	const user, device = "@bot:example.test", "MCPDEVICE"
 	server, whoamiDown := newFakeHomeserver(t, user, device)
-	cfg := Config{Homeserver: server.URL, UserID: user, PickleKey: "test-pickle", DataDir: t.TempDir(), AccessToken: "test-session"}
+	cfg := Config{Homeserver: server.URL, ServerName: "example.test", PickleKey: "test-pickle", DataDir: t.TempDir()}
+	session := testMatrixSession(user, device, "test-session")
 	dbPath := filepath.Join(cfg.DataDir, "matrix-mcp.db")
 
 	whoamiDown.Store(true)
-	if app, err := NewApp(t.Context(), cfg, zerolog.Nop()); err == nil {
+	if app, err := NewApp(t.Context(), cfg, session, context.Background(), zerolog.Nop()); err == nil {
 		app.Close()
 		t.Fatal("application started without a verified Matrix session")
 	}
@@ -317,7 +230,7 @@ func TestFailedStartDoesNotCreateDatabase(t *testing.T) {
 	}
 	_ = db.Close()
 	whoamiDown.Store(false)
-	app, err := NewApp(t.Context(), cfg, zerolog.Nop())
+	app, err := NewApp(t.Context(), cfg, session, context.Background(), zerolog.Nop())
 	if err != nil {
 		t.Fatal(err)
 	}

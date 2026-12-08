@@ -29,6 +29,11 @@ type App struct {
 	store  *Store
 	rooms  *RoomCache
 
+	workerCtx context.Context
+	workerMu  sync.Mutex
+	workers   sync.WaitGroup
+	closed    bool
+
 	ready      atomic.Bool
 	starting   atomic.Bool
 	verified   atomic.Bool
@@ -50,22 +55,12 @@ type waiter struct {
 	ch   chan *event.Event
 }
 
-func NewApp(ctx context.Context, cfg Config, log zerolog.Logger) (*App, error) {
+func NewApp(ctx context.Context, cfg Config, session matrixSession, workerCtx context.Context, log zerolog.Logger) (*App, error) {
+	cli, err := verifyMatrixSession(ctx, cfg, session)
+	if err != nil {
+		return nil, fmt.Errorf("verify Matrix session: %w", err)
+	}
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
-		return nil, err
-	}
-	userID := id.UserID(cfg.UserID)
-	localpart, _, err := userID.Parse()
-	if err != nil {
-		return nil, fmt.Errorf("invalid MATRIX_USER_ID: %w", err)
-	}
-	tokenMode := cfg.AccessToken != ""
-	// In token mode, verify the session before creating matrix-mcp.db, so a
-	// rejected token or unreachable homeserver leaves no database behind.
-	// Later steps such as password login or key upload can still fail after
-	// the database exists.
-	cli, err := newMatrixClient(ctx, cfg)
-	if err != nil {
 		return nil, err
 	}
 	cli.Log = log.With().Str("component", "matrix").Logger()
@@ -84,31 +79,25 @@ func NewApp(ctx context.Context, cfg Config, log zerolog.Logger) (*App, error) {
 	if err = store.Init(ctx); err != nil {
 		return nil, fmt.Errorf("init store: %w", err)
 	}
-	if tokenMode && freshDB {
+	if freshDB {
 		if err = store.BindMatrixDevice(ctx, cli.UserID, cli.DeviceID); err != nil {
 			return nil, fmt.Errorf("bind store to Matrix device: %w", err)
 		}
-	} else if err = store.CheckMatrixDevice(ctx, userID, cli.DeviceID); err != nil {
+	} else if err = store.CheckMatrixDevice(ctx, cli.UserID, cli.DeviceID); err != nil {
 		return nil, fmt.Errorf("bind store to Matrix device: %w", err)
 	}
 	helper, err := cryptohelper.NewCryptoHelper(cli, []byte(cfg.PickleKey), db)
 	if err != nil {
 		return nil, err
 	}
-	if !tokenMode {
-		helper.LoginAs = &mautrix.ReqLogin{
-			Type:                     mautrix.AuthTypePassword,
-			Identifier:               mautrix.UserIdentifier{Type: mautrix.IdentifierTypeUser, User: localpart},
-			Password:                 cfg.Password,
-			InitialDeviceDisplayName: cfg.DeviceName,
-		}
-	}
-	app := &App{cfg: cfg, log: log, cli: cli, crypto: helper, db: db, store: store, waiters: map[int]*waiter{}}
+	app := &App{cfg: cfg, log: log, cli: cli, crypto: helper, db: db, store: store,
+		workerCtx: workerCtx, waiters: map[int]*waiter{},
+		backupStatus: "no recovery key configured for this Matrix device"}
 	helper.DecryptErrorCallback = func(evt *event.Event, err error) {
 		app.log.Debug().Err(err).Stringer("event_id", evt.ID).Msg("live event could not be decrypted")
 	}
 	if err = helper.Init(ctx); err != nil {
-		return nil, fmt.Errorf("crypto init / login: %w", err)
+		return nil, fmt.Errorf("crypto init: %w", err)
 	}
 	if err = store.BindMatrixDevice(ctx, cli.UserID, cli.DeviceID); err != nil {
 		return nil, fmt.Errorf("bind store to Matrix device: %w", err)
@@ -118,15 +107,10 @@ func NewApp(ctx context.Context, cfg Config, log zerolog.Logger) (*App, error) {
 		return nil, fmt.Errorf("purge excluded rooms: %w", err)
 	}
 	app.rooms = NewRoomCache(app)
-	app.log.Info().Stringer("user_id", cli.UserID).Stringer("device_id", cli.DeviceID).Msg("logged in")
+	app.log.Info().Stringer("device_id", cli.DeviceID).Msg("loaded Matrix device")
 
-	if cfg.RecoveryKey != "" {
-		if err := app.setupRecovery(ctx); err != nil {
-			app.log.Error().Err(err).Msg("recovery key setup failed; history from before this device will not decrypt")
-			app.backupStatus = "recovery failed: " + err.Error()
-		}
-	} else {
-		app.backupStatus = "no MATRIX_RECOVERY_KEY set: device is unverified and old history cannot be decrypted"
+	if session.RecoveryKey != "" {
+		_ = app.setupRecovery(ctx, session.RecoveryKey)
 	}
 
 	syncer := cli.Syncer.(*mautrix.DefaultSyncer)
@@ -144,11 +128,32 @@ func NewApp(ctx context.Context, cfg Config, log zerolog.Logger) (*App, error) {
 	return app, nil
 }
 
-func (app *App) setupRecovery(ctx context.Context) error {
+// The account lock serializes setup calls. The backup lock protects status and
+// the key from concurrent status reads and backup imports.
+func (app *App) setupRecovery(ctx context.Context, recoveryKey string) error {
+	err := app.restoreRecovery(ctx, recoveryKey)
+	if err != nil {
+		app.backupMu.Lock()
+		app.backupStatus = "recovery setup failed"
+		app.backupMu.Unlock()
+		app.log.Warn().Msg("Matrix recovery setup failed")
+	}
+	return err
+}
+
+func (app *App) restoreRecovery(ctx context.Context, recoveryKey string) error {
 	mach := app.crypto.Machine()
+	keyID, keyData, err := mach.SSSS.GetDefaultKeyData(ctx)
+	if err != nil {
+		return fmt.Errorf("get secret storage key: %w", err)
+	}
+	key, err := keyData.VerifyRecoveryKey(keyID, recoveryKey)
+	if err != nil {
+		return fmt.Errorf("check recovery key: %w", err)
+	}
 	verifiedFor, _ := app.store.GetKV(ctx, "verified_device")
 	if verifiedFor != app.cli.DeviceID.String() {
-		if err := mach.VerifyWithRecoveryKey(ctx, app.cfg.RecoveryKey); err != nil {
+		if err := mach.VerifyWithRecoveryKey(ctx, recoveryKey); err != nil {
 			return fmt.Errorf("verify device with recovery key: %w", err)
 		}
 		_ = app.store.SetKV(ctx, "verified_device", app.cli.DeviceID.String())
@@ -156,14 +161,6 @@ func (app *App) setupRecovery(ctx context.Context) error {
 	}
 	app.verified.Store(true)
 
-	keyID, keyData, err := mach.SSSS.GetDefaultKeyData(ctx)
-	if err != nil {
-		return fmt.Errorf("get secret storage key: %w", err)
-	}
-	key, err := keyData.VerifyRecoveryKey(keyID, app.cfg.RecoveryKey)
-	if err != nil {
-		return fmt.Errorf("check recovery key: %w", err)
-	}
 	raw, err := mach.SSSS.GetDecryptedAccountData(ctx, event.AccountDataMegolmBackupKey, key)
 	if err != nil {
 		return fmt.Errorf("read key backup secret: %w", err)
@@ -172,7 +169,9 @@ func (app *App) setupRecovery(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("parse key backup secret: %w", err)
 	}
+	app.backupMu.Lock()
 	app.backupKey = bk
+	app.backupMu.Unlock()
 	return app.refreshKeyBackup(ctx, true)
 }
 
@@ -189,7 +188,7 @@ func (app *App) refreshKeyBackup(ctx context.Context, force bool) error {
 	app.lastBackupFetch = time.Now()
 	version, err := app.crypto.Machine().DownloadAndStoreLatestKeyBackup(ctx, app.backupKey)
 	if err != nil {
-		app.backupStatus = "key backup download failed: " + err.Error()
+		app.backupStatus = "key backup download failed"
 		return err
 	}
 	app.backupStatus = fmt.Sprintf("key backup version %s imported at %s", version, time.Now().UTC().Format(time.RFC3339))
@@ -197,20 +196,23 @@ func (app *App) refreshKeyBackup(ctx context.Context, force bool) error {
 	return nil
 }
 
-func (app *App) Run(ctx context.Context) {
-	go app.periodic(ctx)
+func (app *App) Run(ctx context.Context) error {
+	app.startBackground(ctx, app.periodic)
 	for ctx.Err() == nil {
 		err := app.cli.SyncWithContext(ctx)
-		if ctx.Err() != nil {
-			return
+		if isMatrixRevocation(err) {
+			return errSessionRevoked
 		}
-		app.log.Error().Err(err).Msg("sync stopped, retrying in 10s")
+		if ctx.Err() != nil {
+			break
+		}
+		app.log.Warn().Msg("Matrix sync stopped, retrying in 10s")
 		select {
 		case <-ctx.Done():
-			return
 		case <-time.After(10 * time.Second):
 		}
 	}
+	return ctx.Err()
 }
 
 func (app *App) periodic(ctx context.Context) {
@@ -221,14 +223,28 @@ func (app *App) periodic(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if app.backupKey != nil {
-				_ = app.refreshKeyBackup(ctx, true)
-			}
+			_ = app.refreshKeyBackup(ctx, true)
 		}
 	}
 }
 
+func (app *App) startBackground(ctx context.Context, work func(context.Context)) {
+	app.workerMu.Lock()
+	defer app.workerMu.Unlock()
+	if app.closed {
+		return
+	}
+	if app.workerCtx != nil {
+		ctx = app.workerCtx
+	}
+	app.workers.Go(func() { work(ctx) })
+}
+
 func (app *App) Close() {
+	app.workerMu.Lock()
+	app.closed = true
+	app.workerMu.Unlock()
+	app.workers.Wait()
 	_ = app.crypto.Close()
 }
 
@@ -239,7 +255,7 @@ func (app *App) onSync(ctx context.Context, resp *mautrix.RespSync, since string
 			continue
 		}
 		if app.rooms.NoteJoined(roomID, app.ready.Load()) {
-			go app.loadJoinedRoom(context.WithoutCancel(ctx), roomID)
+			app.startBackground(ctx, func(ctx context.Context) { app.loadJoinedRoom(ctx, roomID) })
 		}
 		if room.UnreadNotifications != nil {
 			app.rooms.SetUnread(ctx, roomID, room.UnreadNotifications.NotificationCount, room.UnreadNotifications.HighlightCount)
@@ -253,16 +269,18 @@ func (app *App) onSync(ctx context.Context, resp *mautrix.RespSync, since string
 	}
 	if !app.ready.Load() && app.starting.CompareAndSwap(false, true) {
 		// First sync finished: load the room list and start history indexing in the background.
-		go func() {
-			ctx := context.WithoutCancel(ctx)
-			app.rooms.LoadAll(ctx)
+		app.startBackground(ctx, func(ctx context.Context) {
+			if err := app.rooms.LoadAll(ctx); err != nil {
+				app.starting.Store(false)
+				return
+			}
 			app.ready.Store(true)
 			app.log.Info().Int("rooms", app.rooms.Count()).Msg("ready")
 			// Rooms that changed while LoadAll ran were only marked, not reloaded.
 			app.rooms.ReloadDirty(ctx)
 			app.syncSenderNames(ctx)
 			app.backfillAll(ctx)
-		}()
+		})
 	}
 	return true
 }
@@ -330,7 +348,11 @@ func (app *App) loadJoinedRoom(ctx context.Context, roomID id.RoomID) {
 	startDirty := app.rooms.dirtyGen[roomID]
 	startLeave := app.rooms.leaveGen[roomID]
 	app.rooms.mu.RUnlock()
-	app.rooms.loadSem <- struct{}{}
+	select {
+	case app.rooms.loadSem <- struct{}{}:
+	case <-ctx.Done():
+		return
+	}
 	defer func() { <-app.rooms.loadSem }()
 	if _, err := app.rooms.loadAt(ctx, roomID, true, startDirty, startLeave, false); err != nil {
 		app.log.Warn().Err(err).Stringer("room_id", roomID).Msg("failed to load joined room")
@@ -452,7 +474,7 @@ func (app *App) decryptIfNeeded(ctx context.Context, evt *event.Event) *event.Ev
 	if err == nil {
 		return dec
 	}
-	if app.backupKey != nil && strings.Contains(err.Error(), "no session") {
+	if strings.Contains(err.Error(), "no session") {
 		if app.refreshKeyBackup(ctx, false) == nil {
 			if dec, err = app.crypto.Decrypt(ctx, evt); err == nil {
 				return dec
@@ -541,46 +563,4 @@ func (app *App) backfillRoom(ctx context.Context, roomID id.RoomID, max int) (in
 		from = next
 	}
 	return total, nil
-}
-
-// verifyLogin checks a username and password against the homeserver by logging in and
-// immediately logging out again. Only the account this server runs as may sign in.
-func (app *App) verifyLogin(ctx context.Context, user, password string) (bool, error) {
-	user = strings.TrimSpace(user)
-	uid := id.UserID(user)
-	if !strings.HasPrefix(user, "@") {
-		uid = id.NewUserID(strings.ToLower(user), app.cli.UserID.Homeserver())
-	}
-	if uid != app.cli.UserID {
-		return false, nil
-	}
-	tmp, err := mautrix.NewClient(app.cfg.Homeserver, "", "")
-	if err != nil {
-		return false, err
-	}
-	tmp.Client.CheckRedirect = matrixRedirect
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	resp, err := tmp.Login(ctx, &mautrix.ReqLogin{
-		Type:                     mautrix.AuthTypePassword,
-		Identifier:               mautrix.UserIdentifier{Type: mautrix.IdentifierTypeUser, User: uid.String()},
-		Password:                 password,
-		InitialDeviceDisplayName: "Matrix MCP sign-in check",
-		StoreCredentials:         true,
-	})
-	if err != nil {
-		if errors.Is(err, mautrix.MForbidden) {
-			return false, nil
-		}
-		if errors.Is(err, mautrix.MLimitExceeded) {
-			return false, errors.New("the homeserver is rate limiting logins, try again in a minute")
-		}
-		return false, err
-	}
-	logoutCtx, cancelLogout := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancelLogout()
-	if _, err := tmp.Logout(logoutCtx); err != nil {
-		app.log.Warn().Err(err).Stringer("device_id", resp.DeviceID).Msg("could not log out the sign-in check session")
-	}
-	return resp.UserID == app.cli.UserID, nil
 }

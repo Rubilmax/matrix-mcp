@@ -1,13 +1,13 @@
 # matrix-mcp
 
-A remote [MCP](https://modelcontextprotocol.io) server that gives AI agents full access to a Matrix account, including **end-to-end encrypted** rooms and chats bridged from Messenger, Instagram, WhatsApp, Discord, iMessage and other [mautrix](https://github.com/mautrix) bridges.
+A remote [MCP](https://modelcontextprotocol.io) server that gives AI agents access to each connected user’s Matrix account, including **end-to-end encrypted** rooms and chats bridged from Messenger, Instagram, WhatsApp, Discord, iMessage and other [mautrix](https://github.com/mautrix) bridges.
 
-It logs in as its own Matrix device, decrypts messages, and keeps a local full-text index, so an agent can search and read your chats, send messages, and manage rooms and bridges.
+It creates a dedicated Matrix device and a separate encrypted search index for each connected account, so an agent can search and read your chats, send messages, and manage rooms and bridges.
 
 - **E2EE.** Built on [mautrix-go](https://github.com/mautrix/go). With your recovery key it cross-signs its device and imports the server-side key backup, so older history decrypts too.
 - **Search.** SQLite FTS5 index that survives restarts and folds diacritics, so `zolc` matches `żółć`. It backfills a configurable amount of history per room, and more on demand.
 - **Bridge-aware.** Detects each room's network (`m.bridge`) and the bridge management rooms, and can run bridge bot commands.
-- **Remote.** Streamable HTTP. Authenticate with a static bearer token (Claude Code, Codex, scripts) or OAuth 2.1 with dynamic client registration, which claude.ai and ChatGPT custom connectors need. OAuth sign-in uses the Matrix account itself: the consent page checks your username and password with the homeserver.
+- **Remote.** Streamable HTTP. Authenticate with OAuth authorization code, PKCE, and dynamic client registration. The consent page signs in to the configured homeserver using the user’s Matrix credentials.
 
 ## Tools
 
@@ -22,7 +22,7 @@ It logs in as its own Matrix device, decrypts messages, and keeps a local full-t
 | `backfill_room` | Index older history of a room |
 | `wait_for_messages` | Long-poll for new incoming messages |
 | `send_message` | Markdown or plain text, with replies and threads |
-| `send_file`, `send_reaction`, `edit_message`, `delete_message`, `mark_read` | Messaging |
+| `send_file`, `send_reaction`, `edit_message`, `delete_message`, `mark_read` | Messaging. File URLs and external media redirects must resolve to public addresses |
 | `download_media` | Decrypt and return attachments. Images come inline as a 768 px thumbnail by default (`variant: full` for the original); audio also inline |
 | `decrypt_events` | Decrypt raw events you already have, e.g. the originals of deleted messages from the homeserver database; `download_media` also takes such a raw `event` |
 | `join_room`, `leave_room`, `invite_user`, `remove_user`, `create_room`, `update_room` | Room management, including tags |
@@ -33,102 +33,37 @@ Rooms can be referenced by ID, alias or a unique part of their name. Read-only t
 
 ## Running
 
-The server needs a Matrix account, ideally on the same network as the homeserver. Provide either a password or an access token for a dedicated Matrix device.
+Run one replica alongside a Matrix homeserver with password login enabled. Any local account can connect. Serve Matrix MCP behind HTTPS on a dedicated origin and give it a fresh persistent data volume.
 
 | Variable | Required | Notes |
 | --- | --- | --- |
-| `MATRIX_HOMESERVER` | | Homeserver URL. Default `http://matrix-synapse:8008` |
-| `MATRIX_USER_ID` | yes | e.g. `@me:example.com` |
-| `MATRIX_PASSWORD` | one of these | Logs into the Matrix account and reuses the device from the crypto store on subsequent starts |
-| `MATRIX_ACCESS_TOKEN` | one of these | Access token for a dedicated Matrix device, for example a [MAS compatibility token](https://element-hq.github.io/matrix-authentication-service/reference/cli/manage.html#manage-issue-compatibility-token) |
-| `MATRIX_RECOVERY_KEY` | | Recovery (SSSS) key. Verifies the device and imports the key backup so old messages decrypt |
-| `PICKLE_KEY` | yes | Protects Matrix crypto objects. Keep the same value to preserve the device |
-| `DATABASE_ENCRYPTION` | | Set to `required` to make startup fail when `DATABASE_KEY` is missing |
-| `DATABASE_KEY` | for encrypted storage | Independent 32-byte random key encoded as 64 hex characters. Setting it enables SQLCipher |
-| `MCP_BEARER_TOKEN` | yes | Static client token, at least 32 characters |
-| `PUBLIC_URL` | for OAuth | Public HTTPS origin, e.g. `https://matrix-mcp.example.com`. Enables OAuth for custom connectors in password mode. HTTP is accepted on loopback for local development |
+| `MATRIX_HOMESERVER` | yes | Client API base URL, e.g. `http://matrix-synapse:8008` on a private container network |
+| `MATRIX_SERVER_NAME` | yes | Synapse `server_name` from users’ Matrix IDs, e.g. `example.com` for `@me:example.com` |
+| `PUBLIC_URL` | yes | Browser- and Obot-reachable HTTPS origin, e.g. `https://matrix-mcp.example.com`. HTTP is accepted on loopback for local development |
+| `PICKLE_KEY` | yes | Persistent key for Matrix crypto objects. Generate once with `openssl rand -hex 32` |
+| `DATABASE_KEY` | yes | Independent SQLCipher key. Generate once with `openssl rand -hex 32` |
 | `TZ` | | Time zone for date filters without an explicit offset, e.g. `Europe/Warsaw` |
-| `BACKFILL_PER_ROOM` | | Messages indexed per room on first start. Default 200 |
-| `EXCLUDED_ROOM_IDS` | | Comma-separated, case-sensitive Matrix room IDs starting with `!`. Empty leaves all rooms available |
-| `BRIDGE_BOT_USER_IDS` | | Additional comma-separated bot Matrix user IDs to recognize when room exclusions are configured. Invalid IDs are rejected at startup |
-| `BRIDGE_COMMAND_PREFIXES` | | Additional comma-separated, case-insensitive command prefixes to block when room exclusions are configured, such as a custom prefix that doesn't start with `!` |
+| `BACKFILL_PER_ROOM` | | History events fetched to seed search when the user’s room is first indexed. Default 200. Set 0 to skip automatic backfill |
+| `EXCLUDED_ROOM_IDS` | | Comma-separated, case-sensitive Matrix room IDs starting with `!` |
+| `BRIDGE_BOT_USER_IDS` | | Additional comma-separated Matrix IDs for custom bridge bots recognized by room-exclusion safeguards |
+| `BRIDGE_COMMAND_PREFIXES` | | Additional comma-separated command prefixes to block when room exclusions are configured |
 | `DATA_DIR`, `LISTEN_ADDR`, `DEVICE_NAME` | | Defaults `/data`, `:8080`, `Matrix MCP` |
 
 ```sh
 docker build -t matrix-mcp .
-docker run -d --name matrix-mcp -p 8080:8080 -v matrix-mcp-data:/data \
-  -e MATRIX_HOMESERVER=https://matrix.example.com -e MATRIX_USER_ID=@me:example.com \
-  -e MATRIX_PASSWORD=... -e PICKLE_KEY="$(openssl rand -hex 32)" -e MCP_BEARER_TOKEN="$(openssl rand -hex 32)" \
+docker run -d --name matrix-mcp -p 127.0.0.1:8080:8080 -v matrix-mcp-oauth:/data \
+  -e MATRIX_HOMESERVER=https://matrix.example.com -e MATRIX_SERVER_NAME=example.com \
+  -e PUBLIC_URL=https://matrix-mcp.example.com -e PICKLE_KEY -e DATABASE_KEY \
   matrix-mcp
 ```
 
-Put it behind HTTPS. Keep the `/data` volume: it holds the device keys, the crypto store and the search index.
+Export both keys from your secret manager before starting the container. The Docker image includes SQLCipher with FTS5. Its encrypted `oauth.db` holds OAuth client registrations, hashed MCP tokens, and Matrix device credentials. Each account and device has its own encrypted database below `accounts/` for crypto state, room state, and search. Keep the volume and both keys across restarts. `/healthz` checks server storage independently of any user's initial sync. The MCP `status` tool reports sync, indexing, and key backup for the connected account.
 
 The runtime image runs as UID and GID 10001. Its Docker healthcheck uses the server binary and honors `LISTEN_ADDR`.
 
-`send_file` can fetch public HTTP(S) URLs, up to 50 MiB. For files on a private network, pass the bytes as `base64_data` within the MCP request limit. `download_media` accepts up to 50 MiB for thumbnail processing and up to 8 MiB for original files.
+`send_file` can fetch public HTTP(S) URLs up to 50 MiB. For files on a private network, pass the bytes as `base64_data` within the MCP request limit. `download_media` accepts up to 50 MiB for thumbnail processing and up to 8 MiB for original files.
 
-### Homeservers with password login disabled
-
-Set `MATRIX_ACCESS_TOKEN` instead of `MATRIX_PASSWORD`. The server checks that the token belongs to `MATRIX_USER_ID` and reads its device ID from Matrix. Use a new device dedicated to this MCP instance with no published keys, or a token for the same device already stored in `DATA_DIR/matrix-mcp.db`. Keep the data directory for later starts, and use a fresh data directory for a different account or device. A replacement token must belong to the same account and device. `DEVICE_NAME` only applies when the server logs in with a password.
-
-Use a long-lived token or replace it before expiry and restart the MCP server. Leave `PUBLIC_URL` unset and use the separate `MCP_BEARER_TOKEN` to connect clients. The built-in OAuth consent screen uses Matrix password login.
-
-### Encrypted storage
-
-The Docker image links a pinned SQLCipher release (4.21.0, based on SQLite 3.54.1) with FTS5, and uses it for plaintext and encrypted databases alike. For a fresh encrypted database, set `DATABASE_ENCRYPTION=required` and supply a stable `DATABASE_KEY` generated once with `openssl rand -hex 32`. Store both keys in your secret manager. SQLCipher encrypts `matrix-mcp.db` and its WAL, including device state, decrypted messages, the search index and room previews. Use the same keys after restart. If a first start without `DATABASE_KEY` created a plaintext `matrix-mcp.db` but never logged in to Matrix, stop the service and delete `matrix-mcp.db` with its `-wal` and `-shm` files before setting the key. Migrate a database that has logged in instead. The server opens databases in the SQLCipher 4 format, so a later SQLCipher release with different defaults still reads them. A source build with bundled SQLite supports plaintext storage and rejects encryption settings.
-
-#### Migrating an existing plaintext database
-
-Stop matrix-mcp, wait for it to exit cleanly and keep its existing data directory for rollback. A clean shutdown checkpoints the WAL, so no `matrix-mcp.db-wal` file is left behind. If one remains after a crash, start and stop matrix-mcp once more before the backup. Use a protected, empty working directory and SQLite and SQLCipher CLIs with FTS5 enabled. The export puts the encrypted database in a separate directory. Keep `PICKLE_KEY` and the Matrix login settings from the source installation.
-
-In the working directory, with `DATABASE_KEY` loaded from your secret manager, run the following. The parentheses run it in a subshell, so a failed step does not close your shell. `-init /dev/null` skips any `~/.sqliterc` or SQLCipher init file, which could otherwise turn on `.echo` and print the key. The key reaches SQLCipher through the shell's built-in `printf`, not a command-line argument or a here-document, which older shells write to a temporary file. Replace `/path/to/data` with the original data directory.
-
-```sh
-(
-set -eu
-umask 077
-case "${DATABASE_KEY:-}" in
-  ''|*[!0-9A-Fa-f]*) echo 'DATABASE_KEY must contain 64 hexadecimal characters' >&2; exit 1 ;;
-esac
-if [ "${#DATABASE_KEY}" -ne 64 ]; then
-  echo 'DATABASE_KEY must contain 64 hexadecimal characters' >&2; exit 1
-fi
-
-mkdir encrypted
-sqlite3 -batch -bail -readonly /path/to/data/matrix-mcp.db '.backup source.db'
-user_version=$(sqlite3 -batch -bail source.db 'PRAGMA user_version;')
-
-printf '%s\n' \
-  'PRAGMA cipher_default_compatibility = 4;' \
-  "ATTACH DATABASE 'encrypted/matrix-mcp.db' AS encrypted KEY \"x'$DATABASE_KEY'\";" \
-  "SELECT sqlcipher_export('encrypted');" \
-  "PRAGMA encrypted.user_version = $user_version;" \
-  'DETACH DATABASE encrypted;' |
-  sqlcipher -init /dev/null -batch -bail source.db
-)
-```
-
-Compare the two sets of results below before switching `DATA_DIR`. The integrity checks should say `ok`, and the database version, saved device ID and row counts should match. SQLCipher may print an additional `ok` when it accepts the key. Use a familiar search term to verify the migrated FTS index.
-
-```sh
-checks="PRAGMA integrity_check;
-PRAGMA user_version;
-SELECT device_id FROM crypto_account;
-SELECT count(*) FROM crypto_megolm_inbound_session;
-SELECT count(*) FROM mcp_messages;
-SELECT count(*) FROM mcp_messages_fts;"
-
-sqlite3 -batch -bail source.db "$checks"
-printf '%s\n' \
-  "PRAGMA key = \"x'$DATABASE_KEY'\";" \
-  'PRAGMA cipher_compatibility = 4;' \
-  "$checks" \
-  "SELECT count(*) FROM mcp_messages_fts WHERE mcp_messages_fts MATCH 'searchterm';" |
-  sqlcipher -init /dev/null -batch -bail encrypted/matrix-mcp.db
-```
-
-Point `DATA_DIR` at the encrypted directory and give the service user ownership of it. In the Docker image that is UID 10001, for example `chown -R 10001:10001 encrypted`. Set `DATABASE_KEY` and `DATABASE_ENCRYPTION=required` in the service environment, keep the previous `PICKLE_KEY` and Matrix login settings, and restart. Confirm the device ID and a search result through MCP. For rollback, stop the service and restore the old directory and database settings. The original database, its sidecars, `source.db` and other plaintext backups each retain their existing sensitivity and need their own retention or disposal. SQLite may create WAL sidecars when it reads the original database or opens the working copy. Keep each database and its sidecars together.
+Each user can access bridged chats available to their Matrix account, subject to room exclusions and Matrix permissions. `list_rooms` shows their joined rooms across bridges.
 
 ### Room exclusions
 
@@ -140,26 +75,16 @@ This is an MCP-level boundary. The Matrix device still belongs to your account a
 
 ## Connecting clients
 
-**Claude Code**
+### Open WebUI through Obot
 
-```sh
-claude mcp add --transport http -s user matrix https://matrix-mcp.example.com/mcp \
-  --header "Authorization: Bearer $MATRIX_MCP_TOKEN"
-```
+1. In Obot, add a remote MCP server at `https://matrix-mcp.example.com/mcp`. Add it to a vMCP with access for the intended Obot users. Obot discovers Matrix MCP’s OAuth endpoints and registers a client. For a private-only endpoint, use an [Obot MCP tunnel](https://docs.obot.ai/mcp-gateway/register-remote/).
+2. In Open WebUI’s admin settings, open **Integrations** and add the vMCP’s Streamable HTTP URL as a tool. Choose **OAuth 2.1**, register the client, and save. Set the public WebUI URL and a stable `WEBUI_SECRET_KEY`.
+3. As each user, enable the tool from **+** in a chat. Sign in to Obot, then authorize the Matrix account on the Matrix MCP consent page. Optionally enter that account’s Matrix recovery key to verify its device and import older encrypted history. Run `status` to confirm the expected Matrix user and initial sync.
+4. If Obot still needs upstream authorization, open the vMCP’s **Connect** dialog in Obot as that user. Select **Preconfigure**, finish Matrix consent, and return to Open WebUI.
 
-**Codex** (`~/.codex/config.toml`)
+Obot stores each user’s upstream MCP grant. MCP access tokens last one hour and refresh tokens rotate on use. Replaying a refresh token revokes that sign-in. Pending client registrations expire after 24 hours, and the server replaces the oldest pending registration at capacity. A healthy Matrix device is reused after restart and when the same account reconnects. If Synapse expires or revokes the Matrix device session, reconnect to authorize a fresh device. A fresh device needs the account’s recovery key to decrypt older backed-up history.
 
-```toml
-[mcp_servers.matrix]
-url = "https://matrix-mcp.example.com/mcp"
-bearer_token_env_var = "MATRIX_MCP_TOKEN"
-```
-
-**claude.ai / Claude apps.** Set `PUBLIC_URL`, then go to Settings → Connectors → Add custom connector and enter `https://matrix-mcp.example.com/mcp`. Claude registers itself and opens the consent page, where you sign in with your Matrix username and password.
-
-**ChatGPT.** Enable developer mode (Settings → Apps → Advanced settings), then create an app with the same URL and OAuth authentication.
-
-Only the account the server runs as can sign in. The password is checked by logging in to the homeserver and immediately logging out again, so the homeserver's own rate limits apply. OAuth access tokens last an hour and refresh tokens 60 days. Each refresh token can be used once. Reuse revokes that sign-in's tokens and requires reconnecting. Tokens are stored hashed. Pending registrations expire after 24 hours. The server replaces the oldest pending registration when capacity is reached.
+Direct MCP clients can also use OAuth discovery at the same `/mcp` URL.
 
 ## Development
 
@@ -178,9 +103,11 @@ The `goolm` tag selects the pure-Go Olm implementation; `sqlite_fts5` enables fu
 
 ```sh
 cp evals/tasks.example.json evals/tasks.local.json   # write questions about your own chats
-MATRIX_MCP_URL=https://matrix-mcp.example.com/mcp MATRIX_MCP_TOKEN=... \
+MATRIX_MCP_URL=https://matrix-mcp.example.com/mcp MATRIX_MCP_TOKEN="$MATRIX_MCP_OAUTH_ACCESS_TOKEN" \
   go run ./evals -tasks evals/tasks.local.json -trials 3 -json evals/report.json
 ```
+
+Set `MATRIX_MCP_OAUTH_ACCESS_TOKEN` to a current OAuth access token issued for this endpoint and account. The eval runner uses the token for a single run.
 
 Files matching `*.local.json` are gitignored, so questions about your own chats stay on your machine. Use failing transcripts (`-v`) to improve tool descriptions.
 

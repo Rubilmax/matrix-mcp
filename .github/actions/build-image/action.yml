@@ -20,31 +20,33 @@ runs:
           org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
           org.opencontainers.image.revision=${{ github.sha }}
     - name: smoke test runtime image
-      # The shipped stage has no build tools. Check that its binary rejects an
-      # invalid key and opens SQLCipher storage until login fails.
       shell: bash
       run: |
-        set -u
+        set -eu
         env_args=(
           -e MATRIX_HOMESERVER=http://127.0.0.1:9
-          -e MATRIX_USER_ID=@smoke:example.test
-          -e MATRIX_PASSWORD=smoke
+          -e MATRIX_SERVER_NAME=example.test
+          -e PUBLIC_URL=https://mcp.example.test
           -e PICKLE_KEY=smoke-pickle
-          -e MCP_BEARER_TOKEN=smoke-bearer-token-with-32-characters
-          -e DATABASE_ENCRYPTION=required
         )
         if out=$(docker run --rm "${env_args[@]}" -e DATABASE_KEY=invalid matrix-mcp 2>&1); then
           echo "image accepted an invalid DATABASE_KEY"
           exit 1
         fi
-        echo "$out"
         grep -q 'DATABASE_KEY must contain' <<< "$out"
-        if out=$(docker run --rm "${env_args[@]}" -e DATABASE_KEY="$(openssl rand -hex 32)" matrix-mcp 2>&1); then
-          echo "image started without a homeserver"
-          exit 1
-        fi
-        echo "$out"
-        grep -q 'crypto init / login' <<< "$out"
+        container=$(docker run -d -p 127.0.0.1::8080 "${env_args[@]}" -e DATABASE_KEY="$(openssl rand -hex 32)" matrix-mcp)
+        trap 'docker rm -f "$container" >/dev/null' EXIT
+        address=$(docker port "$container" 8080/tcp)
+        for attempt in {1..20}; do
+          if docker exec "$container" /usr/local/bin/matrix-mcp healthcheck 2>/dev/null; then
+            curl -fsS "http://$address/.well-known/oauth-protected-resource/mcp" |
+              grep -qF '"resource":"https://mcp.example.test/mcp"'
+            exit 0
+          fi
+          sleep 1
+        done
+        docker logs "$container"
+        exit 1
     - name: scan runtime image
       shell: bash
       run: |

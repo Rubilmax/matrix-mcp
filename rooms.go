@@ -91,11 +91,11 @@ func bridgeLocalpart(userID id.UserID) string {
 	return strings.TrimLeft(strings.ToLower(localpart), "_")
 }
 
-func (rc *RoomCache) LoadAll(ctx context.Context) {
+func (rc *RoomCache) LoadAll(ctx context.Context) error {
 	resp, err := rc.app.cli.JoinedRooms(ctx)
 	if err != nil {
 		rc.app.log.Error().Err(err).Msg("failed to list joined rooms")
-		return
+		return err
 	}
 	sem := make(chan struct{}, 6)
 	var wg sync.WaitGroup
@@ -103,8 +103,13 @@ func (rc *RoomCache) LoadAll(ctx context.Context) {
 		if rc.exclusions.contains(roomID) {
 			continue
 		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
+			return ctx.Err()
+		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(roomID id.RoomID) {
 			defer wg.Done()
 			defer func() { <-sem }()
@@ -114,6 +119,7 @@ func (rc *RoomCache) LoadAll(ctx context.Context) {
 		}(roomID)
 	}
 	wg.Wait()
+	return ctx.Err()
 }
 
 func (rc *RoomCache) fetchState(ctx context.Context, roomID id.RoomID, seedMembers bool, startDirty uint64) (mautrix.RoomStateMap, error) {
@@ -524,9 +530,12 @@ func (rc *RoomCache) scheduleReloadLocked(roomID id.RoomID) bool {
 // last change is never lost. A failed reload leaves the room dirty (Get still
 // retries it) but is not retried in the background until the room changes again.
 func (rc *RoomCache) startReloadWorker(ctx context.Context, roomID id.RoomID) {
-	ctx = context.WithoutCancel(ctx)
-	go func() {
-		rc.loadSem <- struct{}{}
+	rc.app.startBackground(context.WithoutCancel(ctx), func(ctx context.Context) {
+		select {
+		case rc.loadSem <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
 		defer func() { <-rc.loadSem }()
 		for {
 			rc.mu.Lock()
@@ -560,7 +569,7 @@ func (rc *RoomCache) startReloadWorker(ctx context.Context, roomID id.RoomID) {
 				return
 			}
 		}
-	}()
+	})
 }
 
 func (rc *RoomCache) Forget(roomID id.RoomID) {
