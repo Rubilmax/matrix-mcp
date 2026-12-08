@@ -1,6 +1,34 @@
 package main
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+)
+
+func TestWriteReportKeepsReplacementPrivate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "report.json")
+	if err := os.WriteFile(path, []byte("old report"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeReport(path, []byte("new report")); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != "new report" {
+		t.Fatalf("report contents = %q, %v", data, err)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mode := info.Mode().Perm(); mode&0o077 != 0 {
+			t.Fatalf("report permissions = %o", mode)
+		}
+	}
+}
 
 func TestFinalAnswer(t *testing.T) {
 	cases := map[string]string{

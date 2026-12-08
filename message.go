@@ -261,8 +261,10 @@ func aggregate(msgs []*Message, includeState bool) []*Message {
 		switch m.Kind {
 		case "edit":
 			if target, ok := byID[m.Edits]; ok {
-				target.Body = m.Body
-				target.Edited = true
+				if target.Sender == m.Sender && target.RoomID == m.RoomID && target.Kind != "deleted" {
+					target.Body = m.Body
+					target.Edited = true
+				}
 				continue
 			}
 		case "reaction":

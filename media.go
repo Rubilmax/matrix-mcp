@@ -26,7 +26,7 @@ func thumbnail(data []byte, maxDim int) (out []byte, width, height int, ok bool)
 		return nil, cfg.Width, cfg.Height, false
 	}
 	// Refuse absurd dimensions before allocating a decode buffer.
-	if cfg.Width*cfg.Height > 80_000_000 {
+	if max(cfg.Width, cfg.Height) > 8192 || cfg.Width*cfg.Height > 16_000_000 {
 		return nil, cfg.Width, cfg.Height, false
 	}
 	src, _, err := image.Decode(bytes.NewReader(data))

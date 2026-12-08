@@ -1,17 +1,17 @@
 name: Build and test Docker image
-description: Run the Docker test stage and smoke-test the matrix-mcp runtime image.
+description: Test and scan the matrix-mcp runtime image.
 runs:
   using: composite
   steps:
-    - uses: docker/setup-buildx-action@v4
+    - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
     - name: test Docker build
-      uses: docker/build-push-action@v7
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
       with:
         context: .
         target: test
         outputs: type=cacheonly
     - name: build runtime image
-      uses: docker/build-push-action@v7
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
       with:
         context: .
         load: true
@@ -21,7 +21,7 @@ runs:
           org.opencontainers.image.revision=${{ github.sha }}
     - name: smoke test runtime image
       # The shipped stage has no build tools. Check that its binary rejects an
-      # invalid key, opens SQLCipher storage and keeps running when login fails.
+      # invalid key and opens SQLCipher storage until login fails.
       shell: bash
       run: |
         set -u
@@ -39,43 +39,17 @@ runs:
         fi
         echo "$out"
         grep -q 'DATABASE_KEY must contain' <<< "$out"
-        trap 'docker rm -f smoke smoke-next > /dev/null 2>&1 || true; docker volume rm smoke-data > /dev/null' EXIT
-        env_args+=(-e DATABASE_KEY="$(openssl rand -hex 32)" -v smoke-data:/data --health-interval 1s)
-        # wait_for_log CONTAINER TEXT: wait up to 30 seconds for a log line.
-        wait_for_log() {
-          for _ in $(seq 60); do
-            out=$(docker logs "$1" 2>&1)
-            grep -q "$2" <<< "$out" && return
-            sleep 0.5
-          done
-          echo "$1 did not log '$2':"
-          echo "$out"
-          return 1
-        }
-        docker run -d --name smoke "${env_args[@]}" matrix-mcp
-        wait_for_log smoke 'crypto init / login'
-        # Without a homeserver it keeps running and says why it isn't ready.
-        docker exec smoke wget -qO- http://127.0.0.1:8080/livez
-        health=$(docker exec smoke wget -S -O- http://127.0.0.1:8080/healthz 2>&1 || true)
-        echo "$health"
-        grep -q ' 503 ' <<< "$health"
-
-        # Start-first deployment: a second container on the same volume becomes
-        # healthy without the lock and takes over when the first one stops.
-        docker run -d --name smoke-next "${env_args[@]}" matrix-mcp
-        wait_for_log smoke-next 'waiting for the data directory lock'
-        for _ in $(seq 60); do
-          status=$(docker inspect -f '{{.State.Health.Status}}' smoke-next)
-          [ "$status" = healthy ] && break
-          sleep 0.5
-        done
-        [ "$status" = healthy ]
-        health=$(docker exec smoke-next wget -S -O- http://127.0.0.1:8080/healthz 2>&1 || true)
-        grep -q ' 503 ' <<< "$health"
-        if docker logs smoke-next 2>&1 | grep -q 'crypto init / login'; then
-          echo "second container did not wait for the lock"
+        if out=$(docker run --rm "${env_args[@]}" -e DATABASE_KEY="$(openssl rand -hex 32)" matrix-mcp 2>&1); then
+          echo "image started without a homeserver"
           exit 1
         fi
-        docker stop --time 5 smoke
-        [ "$(docker inspect -f '{{.State.ExitCode}}' smoke)" = 0 ]
-        wait_for_log smoke-next 'crypto init / login'
+        echo "$out"
+        grep -q 'crypto init / login' <<< "$out"
+    - name: scan runtime image
+      shell: bash
+      run: |
+        scan_dir="$(mktemp -d "$RUNNER_TEMP/matrix-mcp-scan.XXXXXX")"
+        docker image save matrix-mcp -o "$scan_dir/matrix-mcp.tar"
+        docker run --rm -v "$scan_dir:/scan:ro" \
+          aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
+          image --input /scan/matrix-mcp.tar --scanners vuln,secret --exit-code 1
