@@ -46,7 +46,7 @@ The server needs a Matrix account, ideally on the same network as the homeserver
 | `DATABASE_ENCRYPTION` | | Set to `required` to make startup fail when `DATABASE_KEY` is missing |
 | `DATABASE_KEY` | for encrypted storage | Independent 32-byte random key encoded as 64 hex characters. Setting it enables SQLCipher |
 | `MCP_BEARER_TOKEN` | yes | Static client token, at least 32 characters |
-| `PUBLIC_URL` | for OAuth | Public base URL, e.g. `https://matrix-mcp.example.com`. Enables OAuth for custom connectors in password mode |
+| `PUBLIC_URL` | for OAuth | Public HTTPS origin, e.g. `https://matrix-mcp.example.com`. Enables OAuth for custom connectors in password mode. HTTP is accepted on loopback for local development |
 | `TZ` | | Time zone for date filters without an explicit offset, e.g. `Europe/Warsaw` |
 | `BACKFILL_PER_ROOM` | | Messages indexed per room on first start. Default 200 |
 | `EXCLUDED_ROOM_IDS` | | Comma-separated, case-sensitive Matrix room IDs starting with `!`. Empty leaves all rooms available |
@@ -63,6 +63,10 @@ docker run -d --name matrix-mcp -p 8080:8080 -v matrix-mcp-data:/data \
 ```
 
 Put it behind HTTPS. Keep the `/data` volume: it holds the device keys, the crypto store and the search index.
+
+The runtime image runs as UID and GID 10001. Its Docker healthcheck uses the server binary and honors `LISTEN_ADDR`.
+
+`send_file` can fetch public HTTP(S) URLs, up to 50 MiB. For files on a private network, pass the bytes as `base64_data` within the MCP request limit. `download_media` accepts up to 50 MiB for thumbnail processing and up to 8 MiB for original files.
 
 ### Homeservers with password login disabled
 
@@ -155,7 +159,7 @@ bearer_token_env_var = "MATRIX_MCP_TOKEN"
 
 **ChatGPT.** Enable developer mode (Settings → Apps → Advanced settings), then create an app with the same URL and OAuth authentication.
 
-Only the account the server runs as can sign in. The password is checked by logging in to the homeserver and immediately logging out again, so the homeserver's own rate limits apply. OAuth access tokens last an hour and refresh tokens 60 days (they rotate on use). Tokens are stored hashed.
+Only the account the server runs as can sign in. The password is checked by logging in to the homeserver and immediately logging out again, so the homeserver's own rate limits apply. OAuth access tokens last an hour and refresh tokens 60 days. Each refresh token can be used once. Reuse revokes that sign-in's tokens and requires reconnecting. Tokens are stored hashed. Pending registrations expire after 24 hours. The server replaces the oldest pending registration when capacity is reached.
 
 ## Development
 

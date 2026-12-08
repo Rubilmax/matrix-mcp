@@ -11,8 +11,12 @@ import (
 
 func newMatrixClient(ctx context.Context, cfg Config) (*mautrix.Client, error) {
 	client, err := mautrix.NewClient(cfg.Homeserver, "", cfg.AccessToken)
-	if err != nil || cfg.AccessToken == "" {
+	if err != nil {
 		return client, err
+	}
+	client.Client.CheckRedirect = matrixRedirect
+	if cfg.AccessToken == "" {
+		return client, nil
 	}
 
 	session, err := client.Whoami(ctx)

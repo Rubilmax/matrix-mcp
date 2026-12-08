@@ -3,13 +3,16 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestOAuthFlow(t *testing.T) {
@@ -30,7 +33,11 @@ func TestOAuthFlow(t *testing.T) {
 	srv.Config.Handler = mux
 	srv.Start()
 	defer srv.Close()
-	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noRedirect := &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
 	// Unauthenticated request points at the resource metadata.
 	resp, _ := http.Post(srv.URL+"/mcp", "application/json", nil)
@@ -64,19 +71,29 @@ func TestOAuthFlow(t *testing.T) {
 	authQ := url.Values{"client_id": {clientID}, "redirect_uri": {"https://client.example/cb"}, "response_type": {"code"},
 		"code_challenge": {challenge}, "code_challenge_method": {"S256"}, "state": {"xyz"}}
 
-	resp, _ = http.Get(srv.URL + "/authorize?" + authQ.Encode())
+	resp, _ = noRedirect.Get(srv.URL + "/authorize?" + authQ.Encode())
 	if resp.StatusCode != 200 {
 		t.Fatalf("consent page: %d", resp.StatusCode)
 	}
-	bad := url.Values{"client_id": {clientID}, "redirect_uri": {"https://other.example/cb"}, "code_challenge": {challenge}}
-	if resp, _ := http.PostForm(srv.URL+"/authorize", bad); resp.StatusCode != 400 {
+	cookies := resp.Cookies()
+	_ = resp.Body.Close()
+	if len(cookies) != 1 || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteLaxMode {
+		t.Fatalf("unexpected consent cookies: %v", cookies)
+	}
+	bad := url.Values{"client_id": {clientID}, "redirect_uri": {"https://other.example/cb"}, "code_challenge": {challenge}, "csrf": {cookies[0].Value}}
+	if resp, _ := noRedirect.PostForm(srv.URL+"/authorize", bad); resp.StatusCode != 400 {
 		t.Errorf("unregistered redirect_uri should be rejected, got %d", resp.StatusCode)
 	}
 
-	form := url.Values{"client_id": {clientID}, "redirect_uri": {"https://client.example/cb"}, "code_challenge": {challenge}, "state": {"xyz"}, "action": {"allow"}, "username": {"@me:example.com"}}
+	form := url.Values{"client_id": {clientID}, "redirect_uri": {"https://client.example/cb"}, "code_challenge": {challenge},
+		"code_challenge_method": {"S256"}, "state": {"xyz"}, "action": {"allow"}, "username": {"@me:example.com"}}
+	if resp, _ := noRedirect.PostForm(srv.URL+"/authorize", form); resp.StatusCode != 403 {
+		t.Errorf("consent without a CSRF value: got %d", resp.StatusCode)
+	}
+	form.Set("csrf", cookies[0].Value)
 	form.Set("password", "wrong")
-	if resp, _ := noRedirect.PostForm(srv.URL+"/authorize", form); resp.StatusCode != 401 {
-		t.Errorf("wrong password: got %d", resp.StatusCode)
+	if resp, _ := noRedirect.PostForm(srv.URL+"/authorize", form); resp.StatusCode != 401 || resp.Header.Get("Cache-Control") != "no-store" {
+		t.Errorf("wrong password: got %d with headers %v", resp.StatusCode, resp.Header)
 	}
 	form.Set("password", "correct horse battery")
 	resp, _ = noRedirect.PostForm(srv.URL+"/authorize", form)
@@ -133,5 +150,103 @@ func TestOAuthFlow(t *testing.T) {
 	}
 	if st, _ := token(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refresh}, "client_id": {clientID}}); st != 400 {
 		t.Errorf("refresh tokens should rotate, old one still worked: %d", st)
+	}
+	if c := call(tok2["access_token"].(string)); c != 401 {
+		t.Errorf("access token from replayed grant still accepted: %d", c)
+	}
+	if st, _ := token(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tok2["refresh_token"].(string)}, "client_id": {clientID}}); st != 400 {
+		t.Errorf("replacement refresh token survived replay: %d", st)
+	}
+}
+
+func TestOAuthUpgradeAndConcurrentRefresh(t *testing.T) {
+	ctx := t.Context()
+	db := testDB(t)
+	for _, query := range []string{
+		`CREATE TABLE mcp_oauth_clients (client_id TEXT PRIMARY KEY, name TEXT NOT NULL, redirect_uris TEXT NOT NULL, created INTEGER NOT NULL)`,
+		`CREATE TABLE mcp_oauth_tokens (hash TEXT PRIMARY KEY, kind TEXT NOT NULL, client_id TEXT NOT NULL, expires INTEGER NOT NULL)`,
+		`INSERT INTO mcp_oauth_clients VALUES ('existing', 'Test', '["https://example.test/callback"]', 1)`,
+	} {
+		if _, err := db.Exec(ctx, query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	access, refresh := randomToken(), randomToken()
+	expires := time.Now().Add(time.Hour).Unix()
+	for kind, token := range map[string]string{"access": access, "refresh": refresh} {
+		if _, err := db.Exec(ctx, `INSERT INTO mcp_oauth_tokens VALUES ($1, $2, 'existing', $3)`, hashToken(token), kind, expires); err != nil {
+			t.Fatal(err)
+		}
+	}
+	o, err := NewOAuth(ctx, db, "https://example.test", "@me:example.test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.getClient(ctx, "existing"); err != nil || !o.ValidAccessToken(ctx, access) {
+		t.Fatalf("OAuth upgrade lost an existing registration or token: %v", err)
+	}
+	form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refresh}, "client_id": {"existing"}}.Encode()
+	results := make(chan *httptest.ResponseRecorder, 2)
+	start := make(chan struct{})
+	for range 2 {
+		go func() {
+			<-start
+			r := httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(form))
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			w := httptest.NewRecorder()
+			o.handleToken(w, r)
+			results <- w
+		}()
+	}
+	close(start)
+	statuses := map[int]int{}
+	for range 2 {
+		w := <-results
+		statuses[w.Code]++
+	}
+	if statuses[http.StatusOK] != 1 || statuses[http.StatusBadRequest] != 1 {
+		t.Fatalf("unexpected concurrent refresh results: %v", statuses)
+	}
+	var active int
+	err = db.QueryRow(ctx, `SELECT count(*) FROM mcp_oauth_tokens WHERE family != '' AND kind IN ('access', 'refresh')`).Scan(&active)
+	if err != nil || active != 0 {
+		t.Fatalf("revoked grant still has %d active tokens: %v", active, err)
+	}
+}
+
+func TestOAuthRegistrationCapacity(t *testing.T) {
+	ctx := t.Context()
+	db := testDB(t)
+	o, err := NewOAuth(ctx, db, "https://example.test", "@me:example.test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	created := time.Now().Unix()
+	if _, err := db.Exec(ctx, `WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < $1)
+		INSERT INTO mcp_oauth_clients SELECT 'pending-' || n, '', '[]', $2 FROM seq`, maxPendingClients, created); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, `INSERT INTO mcp_oauth_clients VALUES ('approved', '', '[]', 0)`); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	o.handleRegister(w, httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(`{"redirect_uris":["https://example.test/callback"]}`)))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("registration at capacity: %d %s", w.Code, w.Body)
+	}
+	var pending int
+	if err := db.QueryRow(ctx, `SELECT count(*) FROM mcp_oauth_clients WHERE created > 0`).Scan(&pending); err != nil || pending != maxPendingClients {
+		t.Fatalf("pending registrations = %d, want %d: %v", pending, maxPendingClients, err)
+	}
+	if _, err := o.getClient(ctx, "pending-1"); err != sql.ErrNoRows {
+		t.Fatalf("oldest pending registration: %v", err)
+	}
+	if _, err := o.getClient(ctx, "approved"); err != nil {
+		t.Fatalf("approved client was evicted: %v", err)
+	}
+	w = httptest.NewRecorder()
+	o.issueTokens(w, ctx, "pending-1", "")
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("evicted registration issued tokens: %d %s", w.Code, w.Body)
 	}
 }

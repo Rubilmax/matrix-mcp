@@ -402,7 +402,7 @@ func (app *App) ingest(ctx context.Context, evt *event.Event) {
 	case "redaction":
 		_ = app.store.Delete(ctx, evt.RoomID, msg.Redacts)
 	case "edit":
-		_ = app.store.UpdateBody(ctx, evt.RoomID, msg.Edits, msg.Body)
+		_ = app.store.UpdateBody(ctx, evt.RoomID, msg.Edits, msg.Sender, msg.Body)
 	case "reaction", "undecryptable", "membership", "room_name", "room_topic", "deleted":
 	default:
 		app.rooms.Touch(ctx, evt.RoomID, msg)
@@ -474,6 +474,12 @@ func (app *App) fetchHistory(ctx context.Context, roomID id.RoomID, from string,
 	events := make([]*event.Event, 0, len(resp.Chunk))
 	for i := len(resp.Chunk) - 1; i >= 0; i-- {
 		evt := resp.Chunk[i]
+		if evt == nil {
+			continue
+		}
+		if err := checkEventRoom(evt, roomID); err != nil {
+			return nil, "", err
+		}
 		evt.RoomID = roomID
 		events = append(events, app.decryptIfNeeded(ctx, evt))
 	}
@@ -552,6 +558,7 @@ func (app *App) verifyLogin(ctx context.Context, user, password string) (bool, e
 	if err != nil {
 		return false, err
 	}
+	tmp.Client.CheckRedirect = matrixRedirect
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	resp, err := tmp.Login(ctx, &mautrix.ReqLogin{
@@ -570,7 +577,9 @@ func (app *App) verifyLogin(ctx context.Context, user, password string) (bool, e
 		}
 		return false, err
 	}
-	if _, err := tmp.Logout(context.WithoutCancel(ctx)); err != nil {
+	logoutCtx, cancelLogout := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancelLogout()
+	if _, err := tmp.Logout(logoutCtx); err != nil {
 		app.log.Warn().Err(err).Stringer("device_id", resp.DeviceID).Msg("could not log out the sign-in check session")
 	}
 	return resp.UserID == app.cli.UserID, nil

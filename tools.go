@@ -10,8 +10,10 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"maunium.net/go/mautrix"
@@ -23,6 +25,8 @@ import (
 
 const maxUploadBytes = 50 << 20
 const maxInlineMediaBytes = 8 << 20
+
+var mediaSlots = make(chan struct{}, 2)
 
 func ptr[T any](v T) *T { return &v }
 
@@ -49,6 +53,15 @@ func tool[In any](s *mcp.Server, app *App, t *mcp.Tool, fn func(ctx context.Cont
 	mcp.AddTool(s, t, func(ctx context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
 		if !app.ready.Load() && t.Name != "status" {
 			return errResult(errors.New("the Matrix client is still starting up (initial sync); try again in a few seconds"))
+		}
+		switch t.Name {
+		case "send_file", "download_media":
+			select {
+			case mediaSlots <- struct{}{}:
+				defer func() { <-mediaSlots }()
+			default:
+				return errResult(errors.New("media transfers are busy; retry shortly"))
+			}
 		}
 		out, err := fn(ctx, in)
 		if err != nil {
@@ -159,7 +172,7 @@ type MarkReadIn struct {
 
 type SendFileIn struct {
 	Room       string `json:"room" jsonschema:"room ID, alias or unique part of the room name"`
-	URL        string `json:"url,omitempty" jsonschema:"http(s) URL to download the file from"`
+	URL        string `json:"url,omitempty" jsonschema:"public HTTP(S) URL to download the file from"`
 	Base64Data string `json:"base64_data,omitempty" jsonschema:"file contents as base64 (alternative to url)"`
 	Filename   string `json:"filename,omitempty" jsonschema:"file name shown to recipients"`
 	MimeType   string `json:"mime_type,omitempty" jsonschema:"MIME type; detected if empty"`
@@ -459,7 +472,7 @@ func registerTools(s *mcp.Server, app *App) {
 				return nil, err
 			}
 			app.addRelations(&content, room.ID, in.ReplyTo, in.ThreadRoot)
-			resp, err := app.cli.SendMessageEvent(ctx, room.ID, event.EventMessage, &content)
+			resp, err := app.sendRoomMessage(ctx, room.ID, room.Encrypted, &content)
 			if err != nil {
 				return nil, err
 			}
@@ -498,7 +511,7 @@ func registerTools(s *mcp.Server, app *App) {
 					return nil, err
 				}
 			}
-			resp, err := app.cli.SendMessageEvent(ctx, room.ID, event.EventMessage, &content)
+			resp, err := app.sendRoomMessage(ctx, room.ID, room.Encrypted, &content)
 			if err != nil {
 				return nil, err
 			}
@@ -562,8 +575,19 @@ func registerTools(s *mcp.Server, app *App) {
 					return nil, err
 				}
 			}
+			encrypted := room.Encrypted
+			if !encrypted {
+				var encryption event.EncryptionEventContent
+				err := app.cli.StateEvent(ctx, room.ID, event.StateEncryption, "", &encryption)
+				switch {
+				case err == nil:
+					encrypted = true
+				case !errors.Is(err, mautrix.MNotFound):
+					return nil, fmt.Errorf("check room encryption before uploading: %w", err)
+				}
+			}
 			uploadMime := mime
-			if room.Encrypted {
+			if encrypted {
 				file := attachment.NewEncryptedFile()
 				file.EncryptInPlace(data)
 				uploadMime = "application/octet-stream"
@@ -580,7 +604,7 @@ func registerTools(s *mcp.Server, app *App) {
 				content.URL = up.ContentURI.CUString()
 			}
 			app.addRelations(&content, room.ID, in.ReplyTo, "")
-			resp, err := app.cli.SendMessageEvent(ctx, room.ID, event.EventMessage, &content)
+			resp, err := app.sendRoomMessage(ctx, room.ID, encrypted, &content)
 			if err != nil {
 				return nil, err
 			}
@@ -599,6 +623,9 @@ func registerTools(s *mcp.Server, app *App) {
 			out := make([]any, 0, len(in.Events))
 			for _, raw := range in.Events {
 				evt, err := rawEvent(raw)
+				if err == nil {
+					err = checkEventRoom(evt, room.ID)
+				}
 				if err != nil {
 					out = append(out, map[string]any{"error": err.Error()})
 					continue
@@ -631,6 +658,9 @@ func registerTools(s *mcp.Server, app *App) {
 			if err != nil {
 				return nil, err
 			}
+			if evt == nil {
+				return nil, errors.New("message was not found")
+			}
 			if err := checkEventRoom(evt, room.ID); err != nil {
 				return nil, err
 			}
@@ -640,32 +670,33 @@ func registerTools(s *mcp.Server, app *App) {
 			if !ok {
 				return nil, errors.New("event is not a message (or could not be decrypted)")
 			}
-			var data []byte
-			if content.File != nil {
-				uri, err := content.File.URL.Parse()
-				if err != nil {
-					return nil, err
-				}
-				if data, err = app.cli.DownloadBytes(ctx, uri); err != nil {
-					return nil, err
-				}
-				if err = content.File.DecryptInPlace(data); err != nil {
-					return nil, fmt.Errorf("decrypt attachment: %w", err)
-				}
-			} else if content.URL != "" {
-				uri, err := content.URL.Parse()
-				if err != nil {
-					return nil, err
-				}
-				if data, err = app.cli.DownloadBytes(ctx, uri); err != nil {
-					return nil, err
-				}
-			} else {
-				return nil, errors.New("message has no attachment")
-			}
 			mime := ""
 			if content.Info != nil {
 				mime = content.Info.MimeType
+			}
+			limit := maxInlineMediaBytes
+			if in.Variant != "full" && (mime == "" || strings.HasPrefix(mime, "image/")) {
+				limit = maxUploadBytes
+			}
+			mediaURL := content.URL
+			if content.File != nil {
+				mediaURL = content.File.URL
+			}
+			if mediaURL == "" {
+				return nil, errors.New("message has no attachment")
+			}
+			uri, err := mediaURL.Parse()
+			if err != nil {
+				return nil, err
+			}
+			data, err := downloadAttachment(ctx, app.cli, uri, limit)
+			if err != nil {
+				return nil, err
+			}
+			if content.File != nil {
+				if err := content.File.DecryptInPlace(data); err != nil {
+					return nil, fmt.Errorf("decrypt attachment: %w", err)
+				}
 			}
 			if mime == "" {
 				mime = http.DetectContentType(data)
@@ -854,7 +885,7 @@ func registerTools(s *mcp.Server, app *App) {
 			n, ch := app.addWaiter(mgmt.ID)
 			defer app.removeWaiter(n)
 			content := event.MessageEventContent{MsgType: event.MsgText, Body: in.Command}
-			sent, err := app.cli.SendMessageEvent(ctx, mgmt.ID, event.EventMessage, &content)
+			sent, err := app.sendRoomMessage(ctx, mgmt.ID, mgmt.Encrypted, &content)
 			if err != nil {
 				return nil, err
 			}
@@ -931,19 +962,55 @@ func registerTools(s *mcp.Server, app *App) {
 			default:
 				return nil, errors.New("method must be GET, POST, PUT or DELETE")
 			}
-			if !strings.HasPrefix(in.Path, "/_matrix/") && !strings.HasPrefix(in.Path, "/_synapse/") {
-				return nil, errors.New("path must start with /_matrix/ or /_synapse/")
+			endpoint, err := matrixAPIURL(app.cli.HomeserverURL, in.Path)
+			if err != nil {
+				return nil, err
 			}
-			if strings.Contains(path.Clean(strings.SplitN(in.Path, "?", 2)[0]), "..") {
-				return nil, errors.New("invalid path")
-			}
-			full := strings.TrimRight(app.cli.HomeserverURL.String(), "/") + in.Path
-			raw, err := app.cli.MakeRequest(ctx, method, full, in.Body, nil)
+			client := *app.cli.Client
+			client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+			raw, err := app.cli.MakeFullRequest(ctx, mautrix.FullRequest{
+				Method: method, URL: endpoint, RequestJSON: in.Body,
+				ResponseSizeLimit: maxInlineMediaBytes, SensitiveContent: true, Client: &client,
+			})
 			if err != nil {
 				return nil, err
 			}
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(raw)}}}, nil
 		})
+}
+
+var nestedPathEscape = regexp.MustCompile(`%[[:xdigit:]]{2}`)
+
+func matrixAPIURL(base *url.URL, raw string) (string, error) {
+	u, err := url.ParseRequestURI(raw)
+	if err != nil || u.Host != "" || u.IsAbs() ||
+		!strings.HasPrefix(u.EscapedPath(), "/_matrix/") && !strings.HasPrefix(u.EscapedPath(), "/_synapse/") ||
+		path.Clean(u.Path) != strings.TrimSuffix(u.Path, "/") ||
+		strings.ContainsRune(u.Path, '\\') || strings.IndexFunc(u.Path, unicode.IsControl) >= 0 ||
+		nestedPathEscape.MatchString(u.Path) || strings.Contains(raw, "#") {
+		return "", errors.New("path must be a canonical /_matrix/ or /_synapse/ API path")
+	}
+	endpoint := *base
+	endpoint.Path = strings.TrimRight(base.Path, "/") + u.Path
+	endpoint.RawPath = strings.TrimRight(base.EscapedPath(), "/") + u.EscapedPath()
+	endpoint.RawQuery, endpoint.ForceQuery = u.RawQuery, u.ForceQuery
+	endpoint.Fragment, endpoint.RawFragment = "", ""
+	return endpoint.String(), nil
+}
+
+func (app *App) sendRoomMessage(ctx context.Context, roomID id.RoomID, requireEncryption bool, content *event.MessageEventContent) (*mautrix.RespSendEvent, error) {
+	if !requireEncryption {
+		return app.cli.SendMessageEvent(ctx, roomID, event.EventMessage, content)
+	}
+	if app.cli.Crypto == nil {
+		return nil, errors.New("room requires encryption but encryption is unavailable")
+	}
+	// The message includes the attachment key when sending an encrypted file.
+	encrypted, err := app.cli.Crypto.Encrypt(ctx, roomID, event.EventMessage, content)
+	if err != nil {
+		return nil, fmt.Errorf("encrypt room message: %w", err)
+	}
+	return app.cli.SendMessageEvent(ctx, roomID, event.EventEncrypted, encrypted)
 }
 
 func normalizeTag(t string) string {
@@ -992,17 +1059,20 @@ func loadFile(ctx context.Context, in SendFileIn) (data []byte, filename, mime s
 	filename, mime = in.Filename, in.MimeType
 	switch {
 	case in.Base64Data != "":
-		data, err = base64.StdEncoding.DecodeString(strings.TrimSpace(in.Base64Data))
+		encoded := strings.TrimSpace(in.Base64Data)
+		if len(encoded) > base64.StdEncoding.EncodedLen(maxUploadBytes) {
+			return nil, "", "", fmt.Errorf("file larger than %d bytes", maxUploadBytes)
+		}
+		data, err = base64.StdEncoding.DecodeString(encoded)
 		if err != nil {
 			return nil, "", "", fmt.Errorf("invalid base64: %w", err)
 		}
 	case in.URL != "":
-		u, perr := url.Parse(in.URL)
-		if perr != nil || (u.Scheme != "http" && u.Scheme != "https") {
-			return nil, "", "", errors.New("url must be http or https")
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, in.URL, nil)
+		if err != nil || !publicHTTPURL(req.URL) {
+			return nil, "", "", errors.New("file URL must be a public HTTP(S) URL without credentials")
 		}
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, in.URL, nil)
-		resp, derr := (&http.Client{Timeout: 60 * time.Second}).Do(req)
+		resp, derr := publicFileClient.Do(req)
 		if derr != nil {
 			return nil, "", "", derr
 		}
@@ -1010,15 +1080,19 @@ func loadFile(ctx context.Context, in SendFileIn) (data []byte, filename, mime s
 		if resp.StatusCode >= 300 {
 			return nil, "", "", fmt.Errorf("download failed: HTTP %d", resp.StatusCode)
 		}
-		data, err = io.ReadAll(io.LimitReader(resp.Body, maxUploadBytes+1))
-		if err != nil {
-			return nil, "", "", err
+		if resp.ContentLength > maxUploadBytes {
+			return nil, "", "", fmt.Errorf("file larger than %d bytes", maxUploadBytes)
+		}
+		var readErr error
+		data, readErr = io.ReadAll(io.LimitReader(resp.Body, maxUploadBytes+1))
+		if readErr != nil {
+			return nil, "", "", readErr
 		}
 		if mime == "" {
 			mime = strings.TrimSpace(strings.SplitN(resp.Header.Get("Content-Type"), ";", 2)[0])
 		}
 		if filename == "" {
-			filename = path.Base(u.Path)
+			filename = path.Base(req.URL.Path)
 		}
 	default:
 		return nil, "", "", errors.New("provide url or base64_data")
