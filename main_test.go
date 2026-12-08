@@ -5,40 +5,44 @@ import (
 	"testing"
 )
 
-func TestLoadMatrixCredentials(t *testing.T) {
-	const bearer = "test-bearer-value-for-the-mcp-only"
-	t.Setenv("MATRIX_USER_ID", "@bot:example.test")
+func setOAuthConfig(t *testing.T) {
+	t.Helper()
+	t.Setenv("MATRIX_HOMESERVER", "http://matrix-synapse:8008")
+	t.Setenv("MATRIX_SERVER_NAME", "example.test")
+	t.Setenv("PUBLIC_URL", "https://mcp.example.test")
 	t.Setenv("PICKLE_KEY", "test-pickle")
-	t.Setenv("MCP_BEARER_TOKEN", bearer)
+	t.Setenv("DATABASE_KEY", testDatabaseKey)
+	t.Setenv("DATABASE_ENCRYPTION", "")
+}
 
-	for _, tc := range []struct {
-		name, password, token, publicURL, wantError string
-	}{
-		{name: "password and OAuth", password: "test-password", publicURL: "https://mcp.example.test"},
-		{name: "insecure OAuth origin", password: "test-password", publicURL: "http://mcp.example.test", wantError: "must be an HTTPS origin"},
-		{name: "issuer path", password: "test-password", publicURL: "https://mcp.example.test/path", wantError: "must be an HTTPS origin"},
-		{name: "Matrix token", token: "test-matrix-session"},
-		{name: "missing both", wantError: "set exactly one"},
-		{name: "both set", password: "test-password", token: "test-matrix-session", wantError: "set exactly one"},
-		{name: "token with OAuth", token: "test-matrix-session", publicURL: "https://mcp.example.test", wantError: "PUBLIC_URL requires MATRIX_PASSWORD"},
-		{name: "same token for Matrix and MCP", token: bearer, wantError: "must be different"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("MATRIX_PASSWORD", tc.password)
-			t.Setenv("MATRIX_ACCESS_TOKEN", tc.token)
-			t.Setenv("PUBLIC_URL", tc.publicURL)
-			cfg, err := loadConfig()
-			if tc.wantError != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
-					t.Fatalf("expected error containing %q, got %v", tc.wantError, err)
-				}
-				return
-			}
-			if err != nil {
+func TestOAuthConfig(t *testing.T) {
+	setOAuthConfig(t)
+	if cfg, err := loadConfig(); err != nil || cfg.DBEncryption != "required" {
+		t.Fatalf("OAuth configuration = %+v, %v", cfg, err)
+	}
+	for _, origin := range []string{"http://localhost:8080", "http://127.0.0.1:8080", "http://[::1]:8080"} {
+		t.Run(origin, func(t *testing.T) {
+			t.Setenv("PUBLIC_URL", origin)
+			if _, err := loadConfig(); err != nil {
 				t.Fatal(err)
 			}
-			if cfg.Password != tc.password || cfg.AccessToken != tc.token {
-				t.Fatal("configuration did not retain the selected Matrix credentials")
+		})
+	}
+	for _, tc := range []struct{ name, value string }{
+		{"PUBLIC_URL", "http://mcp.example.test"},
+		{"PUBLIC_URL", "https://mcp.example.test/path"},
+		{"PUBLIC_URL", "https://mcp.example.test?"},
+		{"MATRIX_HOMESERVER", ""},
+		{"MATRIX_HOMESERVER", "https://user:password@matrix.example.test"},
+		{"MATRIX_SERVER_NAME", ""},
+		{"MATRIX_SERVER_NAME", "@user:matrix.example.test"},
+		{"PICKLE_KEY", ""},
+		{"DATABASE_KEY", ""},
+	} {
+		t.Run(tc.name+"/"+tc.value, func(t *testing.T) {
+			t.Setenv(tc.name, tc.value)
+			if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), tc.name) {
+				t.Fatalf("configuration error = %v, want %s error", err, tc.name)
 			}
 		})
 	}

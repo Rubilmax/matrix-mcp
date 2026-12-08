@@ -69,11 +69,7 @@ func TestDatabaseEncryptionRejectsSQLiteWithoutCipher(t *testing.T) {
 }
 
 func TestDatabaseConfigurationFailsAtStartup(t *testing.T) {
-	t.Setenv("MATRIX_USER_ID", "@bot:example.test")
-	t.Setenv("MATRIX_PASSWORD", "test-password")
-	t.Setenv("MATRIX_ACCESS_TOKEN", "")
-	t.Setenv("PICKLE_KEY", "test-pickle")
-	t.Setenv("MCP_BEARER_TOKEN", "test-bearer-value-for-the-mcp-only")
+	setOAuthConfig(t)
 	for _, tc := range []struct{ mode, key string }{
 		{mode: "required"},
 		{mode: "yes", key: testDatabaseKey},

@@ -4,7 +4,7 @@
 // matrix MCP and limited to read-only tools, then grades the final "ANSWER:" line against the
 // expected answers. Tasks are JSON files; keep tasks about your own chats in *.local.json (gitignored).
 //
-//	MATRIX_MCP_URL=https://matrix-mcp.example.com/mcp MATRIX_MCP_TOKEN=... \
+//	MATRIX_MCP_URL=https://matrix-mcp.example.com/mcp MATRIX_MCP_TOKEN="$MATRIX_MCP_OAUTH_ACCESS_TOKEN" \
 //	  go run ./evals -tasks evals/tasks.local.json -trials 3
 package main
 
@@ -75,7 +75,7 @@ func main() {
 	flag.Parse()
 	url, token := os.Getenv("MATRIX_MCP_URL"), os.Getenv("MATRIX_MCP_TOKEN")
 	if url == "" || token == "" {
-		fatal("set MATRIX_MCP_URL and MATRIX_MCP_TOKEN")
+		fatal("set MATRIX_MCP_URL and MATRIX_MCP_TOKEN (a current Matrix MCP OAuth access token)")
 	}
 	var tasks []Task
 	for _, f := range strings.Split(*taskFiles, ",") {
