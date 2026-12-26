@@ -70,6 +70,11 @@ func TestOAuthServiceWaitsForDataDirectory(t *testing.T) {
 	wait("/livez", 200, "ok")
 	wait("/healthz", 503, "waiting for another instance")
 	wait("/mcp", 503, "not ready")
+	probe := exec.CommandContext(t.Context(), os.Args[0], "healthcheck")
+	probe.Env = append(os.Environ(), "MATRIX_MCP_TEST_SERVER=1", "LISTEN_ADDR="+addr)
+	if output, err := probe.CombinedOutput(); err != nil {
+		t.Fatalf("container healthcheck should pass while readiness is 503: %v: %s", err, output)
+	}
 	if _, err := os.Stat(filepath.Join(dir, "oauth.db")); !os.IsNotExist(err) {
 		t.Fatalf("OAuth database opened before lock: %v", err)
 	}
