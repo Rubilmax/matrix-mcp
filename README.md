@@ -32,6 +32,8 @@ It creates a dedicated Matrix device and a separate encrypted search index for e
 
 Rooms can be referenced by ID, alias or a unique part of their name. Read-only tools carry `readOnlyHint`; sending and deleting tools are marked as writes.
 
+For a local file, call `create_upload`, run the returned `curl` command, then call `send_file` with the `upload_id`. The link accepts one `PUT` of up to 50 MiB and expires after 15 minutes. Anyone holding the link can upload that file; only the Matrix account runtime that created it can send it, and room exclusions still apply. The file stays in memory and can be sent to additional permitted rooms while the link is valid. Uploads share a 100 MiB process budget and do not survive restart or account retirement. Keep upload URLs private and configure the HTTPS proxy to accept `PUT /upload/` and the desired file size.
+
 ## Running
 
 Run one replica alongside a Matrix homeserver with password login enabled. Any local account can connect. Serve Matrix MCP behind HTTPS on a dedicated origin and give it a fresh persistent data volume.
@@ -61,9 +63,11 @@ docker run -d --name matrix-mcp -p 127.0.0.1:8080:8080 -v matrix-mcp-oauth:/data
 
 Export both keys from your secret manager before starting the container. The Docker image includes SQLCipher with FTS5. Its encrypted `oauth.db` holds OAuth client registrations, hashed MCP tokens, and Matrix device credentials. Each account and device has its own encrypted database below `accounts/` for crypto state, room state, and search. Keep the volume and both keys across restarts. `/healthz` checks server storage independently of any user's initial sync. The MCP `status` tool reports sync, indexing, and key backup for the connected account.
 
-The runtime image runs as UID and GID 10001. Its Docker healthcheck uses the server binary and honors `LISTEN_ADDR`.
+The runtime image runs as UID and GID 10001. Its Docker healthcheck calls `/livez` through the server binary and honors `LISTEN_ADDR`. `/livez` only checks whether the process is responding. Monitor `/healthz` separately: it returns 503 while waiting for the volume or initializing OAuth storage. An individual homeserver/session outage does not bring down the other accounts; check the account's MCP `status` separately.
 
-`send_file` can fetch public HTTP(S) URLs up to 50 MiB. For files on a private network, pass the bytes as `base64_data` within the MCP request limit. `download_media` accepts up to 50 MiB for thumbnail processing and up to 8 MiB for original files.
+Only one process can open a given `DATA_DIR`. A second process can pass the Docker liveness check while it waits on `matrix-mcp.lock`; it returns 503 to MCP and OAuth requests until it takes over. Never delete the lock file and use a local volume, not shared network storage. When upgrading from a version that didn't take the lock, stop the old process before starting the new one. Existing multi-user OAuth volumes and keys are reused without a storage conversion. Older single-account `MATRIX_USER_ID`, `MATRIX_PASSWORD`, `MATRIX_ACCESS_TOKEN` and `MCP_BEARER_TOKEN` deployments still require the OAuth setup and a separate volume; this update does not import their device or index.
+
+`send_file` can fetch public HTTP(S) URLs up to 50 MiB. For files on a private network, use an upload link or pass `base64_data` within the MCP request limit. `download_media` accepts up to 50 MiB for thumbnail processing and up to 8 MiB for original files.
 
 Each user can access bridged chats available to their Matrix account, subject to room exclusions and Matrix permissions. `list_rooms` shows their joined rooms across bridges.
 
@@ -91,6 +95,8 @@ This is an MCP-level boundary. The Matrix device still belongs to your account a
 4. If Obot still needs upstream authorization, open the vMCP’s **Connect** dialog in Obot as that user. Select **Preconfigure**, finish Matrix consent, and return to Open WebUI.
 
 Obot stores each user’s upstream MCP grant. MCP access tokens last one hour and refresh tokens rotate on use. Replaying a refresh token revokes that sign-in. Pending client registrations expire after 24 hours, and the server replaces the oldest pending registration at capacity. A healthy Matrix device is reused after restart and when the same account reconnects. If Synapse expires or revokes the Matrix device session, reconnect to authorize a fresh device. A fresh device needs the account’s recovery key to decrypt older backed-up history.
+
+If the session is still valid but the homeserver loses the device's published keys, Matrix MCP republishes the same keys when that account runtime initializes and reapplies the saved recovery key when available. It does not persist Matrix passwords or retry a password login without new consent.
 
 Direct MCP clients can also use OAuth discovery at the same `/mcp` URL.
 
