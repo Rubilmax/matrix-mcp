@@ -56,7 +56,7 @@ func TestEnabledToolsMCP(t *testing.T) {
 
 func enabledToolsTestApp(t *testing.T, cfg Config) *App {
 	t.Helper()
-	app := &App{cfg: cfg, store: testStore(t), log: zerolog.Nop()}
+	app := &App{uploads: &uploads{}, cfg: cfg, store: testStore(t), log: zerolog.Nop()}
 	app.rooms = NewRoomCache(app)
 	app.ready.Store(true)
 	return app

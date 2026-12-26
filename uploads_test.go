@@ -45,6 +45,8 @@ func TestUploadAndSendFile(t *testing.T) {
 		case strings.HasSuffix(r.URL.Path, "/upload"):
 			media = body
 			writeJSON(w, http.StatusOK, map[string]string{"content_uri": "mxc://example.test/file"})
+		case strings.HasSuffix(r.URL.Path, "/state/m.room.encryption/") || strings.HasSuffix(r.URL.Path, "/state/m.room.encryption"):
+			writeJSON(w, http.StatusNotFound, map[string]string{"errcode": "M_NOT_FOUND"})
 		case strings.Contains(r.URL.Path, "/send/m.room.message/"):
 			sent = event.MessageEventContent{}
 			_ = json.Unmarshal(body, &sent)
@@ -80,7 +82,7 @@ func TestUploadAndSendFile(t *testing.T) {
 		t.Fatalf("sending before the upload: %s", got)
 	}
 
-	h := uploadHandler(&app.uploads)
+	h := uploadHandler(app.uploads)
 	path := strings.TrimPrefix(link.UploadURL, "https://mcp.example.test")
 	if w := put(t, h, path+"kartka%20%C5%9Bwi%C4%85teczna.jpg", bytes.NewReader(jpeg)); w.Code != http.StatusCreated {
 		t.Fatalf("upload: %d %s", w.Code, w.Body)
@@ -110,7 +112,7 @@ func TestUploadAndSendFile(t *testing.T) {
 func TestUploadRejects(t *testing.T) {
 	u := &uploads{}
 	h := uploadHandler(u)
-	id, err := u.create()
+	id, err := u.create(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +154,7 @@ func TestUploadLimits(t *testing.T) {
 	u := &uploads{}
 	begin := func() (string, *upload, int) {
 		t.Helper()
-		id, err := u.create()
+		id, err := u.create(nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -165,12 +167,12 @@ func TestUploadLimits(t *testing.T) {
 		t.Fatalf("upload beyond the memory limit: %d, want 503", status)
 	}
 	u.finish(first, firstFile, []byte("x"), "", "", nil)
-	u.markSent(first)
+	u.markSent(nil, first)
 	_, _, status := begin()
 	if status != 0 {
 		t.Fatalf("a sent file must make room for a new one: %d", status)
 	}
-	if _, _, _, err := u.get(first); err == nil {
+	if _, _, _, err := u.get(nil, first); err == nil {
 		t.Fatal("the sent file should be gone")
 	}
 	u.remove(second) // as the timer does, while the file is still arriving
@@ -184,20 +186,20 @@ func TestUploadLimits(t *testing.T) {
 		t.Fatalf("held = %d, want %d", u.held, maxUploadBytes)
 	}
 	for len(u.files) < maxUploadLinks {
-		if _, err := u.create(); err != nil {
+		if _, err := u.create(nil); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := u.create(); err == nil {
+	if _, err := u.create(nil); err == nil {
 		t.Fatal("the number of open links must be limited")
 	}
 	for _, f := range u.files {
 		f.sent = f.state == uploadWaiting
 	}
-	if _, err := u.create(); err != nil {
+	if _, err := u.create(nil); err != nil {
 		t.Fatalf("links of sent files must make room: %v", err)
 	}
-	u.clear()
+	u.clear(nil)
 	if len(u.files) != 0 {
 		t.Fatalf("%d links left after clear", len(u.files))
 	}
@@ -230,7 +232,7 @@ func TestStalledUploadEndsWithItsLink(t *testing.T) {
 	u := &uploads{}
 	srv := httptest.NewServer(uploadHandler(u))
 	t.Cleanup(srv.Close)
-	id, err := u.create()
+	id, err := u.create(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,7 +264,7 @@ func TestStalledUploadEndsWithItsLink(t *testing.T) {
 
 func TestInterruptedUploadAfterExpiry(t *testing.T) {
 	u := &uploads{}
-	id, err := u.create()
+	id, err := u.create(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,14 +301,14 @@ func TestUploadedName(t *testing.T) {
 
 func TestUploadContentType(t *testing.T) {
 	u := &uploads{}
-	id, err := u.create()
+	id, err := u.create(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r := httptest.NewRequest(http.MethodPut, "/upload/"+id+"/photo", strings.NewReader("\xff\xd8\xff\xe0"))
 	r.Header.Set("Content-Type", "application/octet-stream; charset=binary")
 	uploadHandler(u).ServeHTTP(httptest.NewRecorder(), r)
-	if _, _, mime, err := (&App{uploads: uploads{files: u.files}}).loadFile(context.Background(), SendFileIn{UploadID: id}); err != nil || mime != "image/jpeg" {
+	if _, _, mime, err := (&App{uploads: &uploads{files: u.files}}).loadFile(context.Background(), SendFileIn{UploadID: id}); err != nil || mime != "image/jpeg" {
 		t.Fatalf("type = %q, %v, want image/jpeg", mime, err)
 	}
 }
@@ -319,7 +321,7 @@ func TestUploadCommand(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	t.Cleanup(cancel)
 	app := enabledToolsTestApp(t, Config{})
-	srv := httptest.NewServer(uploadHandler(&app.uploads))
+	srv := httptest.NewServer(uploadHandler(app.uploads))
 	t.Cleanup(srv.Close)
 	app.cfg.PublicURL = srv.URL
 	_, call := connectTestTools(ctx, t, app)
@@ -339,7 +341,7 @@ func TestUploadCommand(t *testing.T) {
 	if out, err := exec.CommandContext(ctx, "sh", "-c", command).CombinedOutput(); err != nil {
 		t.Fatalf("%s: %v: %s", command, err, out)
 	}
-	if data, got, _, err := app.uploads.get(link.UploadID); err != nil || got != name || string(data) != "picture" {
+	if data, got, _, err := app.uploads.get(nil, link.UploadID); err != nil || got != name || string(data) != "picture" {
 		t.Fatalf("stored %q as %q (%v)", data, got, err)
 	}
 	if out, err := exec.CommandContext(ctx, "sh", "-c", command).CombinedOutput(); err == nil || !strings.Contains(string(out), "already been used") {
