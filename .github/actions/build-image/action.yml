@@ -34,19 +34,41 @@ runs:
           exit 1
         fi
         grep -q 'DATABASE_KEY must contain' <<< "$out"
-        container=$(docker run -d -p 127.0.0.1::8080 "${env_args[@]}" -e DATABASE_KEY="$(openssl rand -hex 32)" matrix-mcp)
-        trap 'docker rm -f "$container" >/dev/null' EXIT
-        address=$(docker port "$container" 8080/tcp)
-        for attempt in {1..20}; do
-          if docker exec "$container" /usr/local/bin/matrix-mcp healthcheck 2>/dev/null; then
-            curl -fsS "http://$address/.well-known/oauth-protected-resource/mcp" |
-              grep -qF '"resource":"https://mcp.example.test/mcp"'
-            exit 0
-          fi
-          sleep 1
-        done
-        docker logs "$container"
-        exit 1
+        volume=$(docker volume create)
+        first=""
+        second=""
+        cleanup() {
+          if [[ -n "$second" ]]; then docker rm -f "$second" >/dev/null || true; fi
+          if [[ -n "$first" ]]; then docker rm -f "$first" >/dev/null || true; fi
+          docker volume rm "$volume" >/dev/null || true
+        }
+        trap cleanup EXIT
+        env_args+=(-e DATABASE_KEY="$(openssl rand -hex 32)" -v "$volume:/data" --health-interval 1s)
+        start() { docker run -d -p 127.0.0.1::8080 "${env_args[@]}" matrix-mcp; }
+        wait_for() {
+          local container="$1" path="$2" expected="$3" text="$4" address out status
+          address=$(docker port "$container" 8080/tcp)
+          for _ in {1..60}; do
+            out=$(curl --silent --max-time 2 --write-out $'\n%{http_code}' "http://$address$path" || true)
+            status=${out##*$'\n'}
+            if [[ "$status" == "$expected" && "$out" == *"$text"* ]]; then return 0; fi
+            sleep 0.5
+          done
+          printf 'Expected %s %s (%s); got %s\n' "$path" "$expected" "$text" "$out" >&2
+          docker logs "$container" >&2
+          return 1
+        }
+        first=$(start)
+        wait_for "$first" /healthz 200 ok
+        wait_for "$first" /.well-known/oauth-protected-resource/mcp 200 '"resource":"https://mcp.example.test/mcp"'
+        second=$(start)
+        wait_for "$second" /healthz 503 'waiting for another instance'
+        wait_for "$second" /mcp 503 'not ready'
+        docker exec "$second" /usr/local/bin/matrix-mcp healthcheck
+        docker stop --time 5 "$first"
+        test "$(docker inspect -f '{{.State.ExitCode}}' "$first")" = 0
+        wait_for "$second" /healthz 200 ok
+        wait_for "$second" /.well-known/oauth-protected-resource/mcp 200 '"resource":"https://mcp.example.test/mcp"'
     - name: scan runtime image
       shell: bash
       run: |
