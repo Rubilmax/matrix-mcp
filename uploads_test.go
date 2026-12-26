@@ -11,11 +11,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
 )
 
 func put(t *testing.T, h http.Handler, path string, body io.Reader) *httptest.ResponseRecorder {
@@ -31,23 +33,46 @@ func uploadHandler(u *uploads) http.Handler {
 	return mux
 }
 
+type uploadTestCrypto struct {
+	mautrix.CryptoHelper
+	beforeEncryption func(*event.MessageEventContent)
+}
+
+func (c uploadTestCrypto) Encrypt(_ context.Context, _ id.RoomID, _ event.Type, content any) (*event.EncryptedEventContent, error) {
+	c.beforeEncryption(content.(*event.MessageEventContent))
+	return &event.EncryptedEventContent{Algorithm: id.AlgorithmMegolmV1}, nil
+}
+
 // A file goes from the upload link to a room, also to a second one, and arrives
 // intact in encrypted rooms.
 func TestUploadAndSendFile(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	t.Cleanup(cancel)
 	jpeg := append([]byte("\xff\xd8\xff\xe0"), bytes.Repeat([]byte("picture"), 100)...)
+	var mu sync.Mutex
 	var media []byte
 	var sent event.MessageEventContent
+	var encryptedSend bool
+	lastSend := func() ([]byte, event.MessageEventContent, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		return media, sent, encryptedSend
+	}
 	homeserver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/upload"):
 			media = body
 			writeJSON(w, http.StatusOK, map[string]string{"content_uri": "mxc://example.test/file"})
 		case strings.HasSuffix(r.URL.Path, "/state/m.room.encryption/") || strings.HasSuffix(r.URL.Path, "/state/m.room.encryption"):
 			writeJSON(w, http.StatusNotFound, map[string]string{"errcode": "M_NOT_FOUND"})
+		case strings.Contains(r.URL.Path, "/send/m.room.encrypted/"):
+			encryptedSend = true
+			writeJSON(w, http.StatusOK, map[string]string{"event_id": "$sent"})
 		case strings.Contains(r.URL.Path, "/send/m.room.message/"):
+			encryptedSend = false
 			sent = event.MessageEventContent{}
 			_ = json.Unmarshal(body, &sent)
 			writeJSON(w, http.StatusOK, map[string]string{"event_id": "$sent"})
@@ -63,6 +88,11 @@ func TestUploadAndSendFile(t *testing.T) {
 	}
 	app := enabledToolsTestApp(t, Config{PublicURL: "https://mcp.example.test"})
 	app.cli = cli
+	cli.Crypto = uploadTestCrypto{beforeEncryption: func(content *event.MessageEventContent) {
+		mu.Lock()
+		defer mu.Unlock()
+		sent = *content
+	}}
 	app.rooms.rooms[allowedRoom] = &RoomInfo{ID: allowedRoom, Name: "Plain chat", joined: true}
 	app.rooms.rooms["!secret:example.test"] = &RoomInfo{ID: "!secret:example.test", Name: "Secret chat", joined: true, Encrypted: true}
 	_, call := connectTestTools(ctx, t, app)
@@ -93,7 +123,8 @@ func TestUploadAndSendFile(t *testing.T) {
 
 	for range 2 { // the stored file must survive being encrypted
 		call("send_file", map[string]any{"room": "Secret chat", "upload_id": link.UploadID}, false)
-		if sent.File == nil {
+		media, sent, encryptedSend := lastSend()
+		if sent.File == nil || !encryptedSend {
 			t.Fatal("the file was sent unencrypted to an encrypted room")
 		}
 		if got, err := sent.File.Decrypt(media); err != nil || !bytes.Equal(got, jpeg) {
@@ -101,11 +132,12 @@ func TestUploadAndSendFile(t *testing.T) {
 		}
 	}
 	call("send_file", map[string]any{"room": "Plain chat", "upload_id": link.UploadID, "caption": "Wesołych Świąt"}, false)
-	if !bytes.Equal(media, jpeg) {
+	lastMedia, lastMessage, lastEncrypted := lastSend()
+	if lastEncrypted || !bytes.Equal(lastMedia, jpeg) {
 		t.Fatal("the sent file differs from the original")
 	}
-	if sent.MsgType != event.MsgImage || sent.FileName != "kartka świąteczna.jpg" || sent.Body != "Wesołych Świąt" || sent.Info.MimeType != "image/jpeg" {
-		t.Fatalf("sent message = %+v, info = %+v", sent, sent.Info)
+	if lastMessage.MsgType != event.MsgImage || lastMessage.FileName != "kartka świąteczna.jpg" || lastMessage.Body != "Wesołych Świąt" || lastMessage.Info.MimeType != "image/jpeg" {
+		t.Fatalf("sent message = %+v, info = %+v", lastMessage, lastMessage.Info)
 	}
 }
 
