@@ -91,7 +91,16 @@ func TestUploadAndSendFile(t *testing.T) {
 	cli.Crypto = uploadTestCrypto{beforeEncryption: func(content *event.MessageEventContent) {
 		mu.Lock()
 		defer mu.Unlock()
-		sent = *content
+		// Match a recipient: parse the serialized plaintext after room-event decryption.
+		payload, err := json.Marshal(content)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		sent = event.MessageEventContent{}
+		if err := json.Unmarshal(payload, &sent); err != nil {
+			t.Error(err)
+		}
 	}}
 	app.rooms.rooms[allowedRoom] = &RoomInfo{ID: allowedRoom, Name: "Plain chat", joined: true}
 	app.rooms.rooms["!secret:example.test"] = &RoomInfo{ID: "!secret:example.test", Name: "Secret chat", joined: true, Encrypted: true}
