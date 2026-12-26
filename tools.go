@@ -563,7 +563,10 @@ func registerTools(s *mcp.Server, app *App) {
 
 	tool(s, app, &mcp.Tool{Name: "create_upload", Description: "Get a link for uploading one file from your computer or sandbox to this server, so that send_file can send it. Sends nothing by itself. Run the returned command with the file's path, then call send_file with the upload_id.", Annotations: &mcp.ToolAnnotations{Title: "Create upload link", DestructiveHint: ptr(false), OpenWorldHint: ptr(false)}},
 		func(ctx context.Context, in CreateUploadIn) (any, error) {
-			id, err := app.uploads.create()
+			if app.uploads == nil {
+				return nil, errors.New("uploads are unavailable")
+			}
+			id, err := app.uploads.create(app.uploadOwner)
 			if err != nil {
 				return nil, err
 			}
@@ -635,7 +638,9 @@ func registerTools(s *mcp.Server, app *App) {
 			if err != nil {
 				return nil, err
 			}
-			app.uploads.markSent(in.UploadID)
+			if in.UploadID != "" && app.uploads != nil {
+				app.uploads.markSent(app.uploadOwner, in.UploadID)
+			}
 			return map[string]any{"message_id": resp.EventID, "filename": filename, "size": content.Info.Size}, nil
 		})
 
@@ -1092,7 +1097,10 @@ func (a *App) loadFile(ctx context.Context, in SendFileIn) (data []byte, filenam
 	switch {
 	case in.UploadID != "":
 		var name, contentType string
-		data, name, contentType, err = a.uploads.get(in.UploadID)
+		if !a.cfg.toolAvailable("create_upload") || a.uploads == nil {
+			return nil, "", "", errors.New("upload links are unavailable")
+		}
+		data, name, contentType, err = a.uploads.get(a.uploadOwner, in.UploadID)
 		if err != nil {
 			return nil, "", "", err
 		}

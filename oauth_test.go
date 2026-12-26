@@ -288,6 +288,13 @@ func TestOAuthMultiUser(t *testing.T) {
 	wantHTTP(t, restarted.call(alice.Access, "tools/list", "{}"), 503, "temporarily unavailable")
 	wantHTTP(t, restarted.post("/token", restarted.refreshForm(alice.Refresh), nil), 503, "temporarily_unavailable")
 	matrix.setWhoamiDown(false)
+	if _, err := db.Exec(t.Context(), `CREATE TRIGGER reject_token_insert BEFORE INSERT ON oauth_tokens BEGIN SELECT RAISE(ABORT, 'fixture failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	wantHTTP(t, restarted.post("/token", restarted.refreshForm(alice.Refresh), nil), 503, "temporarily_unavailable")
+	if _, err := db.Exec(t.Context(), `DROP TRIGGER reject_token_insert`); err != nil {
+		t.Fatal(err)
+	}
 
 	var refreshed [2]*httptest.ResponseRecorder
 	var attempts sync.WaitGroup

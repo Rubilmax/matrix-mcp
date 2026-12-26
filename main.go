@@ -123,28 +123,18 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	if err = os.MkdirAll(cfg.DataDir, 0o700); err != nil {
-		log.Fatal().Err(err).Msg("could not create data directory")
-	}
-	db, _, err := openNamedDatabase(ctx, cfg, "oauth.db")
-	if err != nil {
-		log.Fatal().Err(err).Msg("could not open OAuth database")
-	}
-	defer db.Close()
-	accounts, err := newAccounts(ctx, cfg, db, log)
-	if err != nil {
-		log.Fatal().Err(err).Msg("could not initialize Matrix sessions")
-	}
-	oauth, err := NewOAuth(ctx, accounts, cfg.PublicURL)
-	if err != nil {
-		log.Fatal().Err(err).Msg("could not initialize OAuth")
-	}
-	mux := oauth.Handler()
+	svc := &service{}
+	shutdownDone := make(chan struct{})
+	serviceDone := make(chan struct{})
+	go func() {
+		defer close(serviceDone)
+		svc.run(ctx, cfg, log, shutdownDone)
+	}()
 	httpServer := &http.Server{
-		Addr: cfg.ListenAddr, Handler: mux, ReadHeaderTimeout: 15 * time.Second,
+		Addr: cfg.ListenAddr, Handler: svc, ReadHeaderTimeout: 15 * time.Second,
+		BaseContext: func(net.Listener) context.Context { return ctx },
 		ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10,
 	}
-	shutdownDone := make(chan struct{})
 	go func() {
 		defer close(shutdownDone)
 		<-ctx.Done()
@@ -158,10 +148,9 @@ func main() {
 	err = httpServer.ListenAndServe()
 	stop()
 	<-shutdownDone
-	accounts.Close()
+	<-serviceDone
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Error().Err(err).Msg("HTTP server failed")
-		_ = db.Close()
 		os.Exit(1)
 	}
 }
