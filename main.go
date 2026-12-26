@@ -173,7 +173,7 @@ func healthcheck() error {
 		host = "127.0.0.1"
 	}
 	client := &http.Client{Timeout: 4 * time.Second, Transport: &http.Transport{}}
-	resp, err := client.Get("http://" + net.JoinHostPort(host, port) + "/healthz")
+	resp, err := client.Get("http://" + net.JoinHostPort(host, port) + "/livez")
 	if err != nil {
 		return err
 	}
