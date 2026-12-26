@@ -29,7 +29,8 @@ type App struct {
 	store  *Store
 	rooms  *RoomCache
 
-	uploads uploads
+	uploads     *uploads
+	uploadOwner *uploadOwner
 
 	toolNames []string // registered MCP tools, set at startup
 
@@ -89,6 +90,9 @@ func NewApp(ctx context.Context, cfg Config, session matrixSession, workerCtx co
 		}
 	} else if err = store.CheckMatrixDevice(ctx, cli.UserID, cli.DeviceID); err != nil {
 		return nil, fmt.Errorf("bind store to Matrix device: %w", err)
+	}
+	if err = reconcileDeviceKeys(ctx, cli, store, cfg.PickleKey, log); err != nil {
+		return nil, fmt.Errorf("restore device keys: %w", err)
 	}
 	helper, err := cryptohelper.NewCryptoHelper(cli, []byte(cfg.PickleKey), db)
 	if err != nil {
@@ -244,12 +248,18 @@ func (app *App) startBackground(ctx context.Context, work func(context.Context))
 	app.workers.Go(func() { work(ctx) })
 }
 
+func (app *App) clearUploads() {
+	if app.uploads != nil {
+		app.uploads.clear(app.uploadOwner)
+	}
+}
+
 func (app *App) Close() {
 	app.workerMu.Lock()
 	app.closed = true
 	app.workerMu.Unlock()
 	app.workers.Wait()
-	app.uploads.clear()
+	app.clearUploads()
 	_ = app.crypto.Close()
 }
 

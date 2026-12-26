@@ -27,7 +27,14 @@ const (
 	uploadStored
 )
 
+// An owner is unique to an account runtime, including across device replacements.
+type uploadOwner struct {
+	identity matrixIdentity
+	closed   bool // guarded by the uploads mutex
+}
+
 type upload struct {
+	owner    *uploadOwner
 	state    uploadState
 	reserved int64
 	data     []byte
@@ -50,9 +57,12 @@ type uploads struct {
 
 // create returns the ID of a new upload link. The ID is random and is the only
 // permission needed to store one file; it can't be used to read anything.
-func (u *uploads) create() (string, error) {
+func (u *uploads) create(owner *uploadOwner) (string, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	if owner != nil && owner.closed {
+		return "", errors.New("uploads are unavailable for this Matrix session")
+	}
 	u.dropSent(func() bool { return len(u.files) < maxUploadLinks })
 	if len(u.files) >= maxUploadLinks {
 		return "", errors.New("too many open upload links; wait a few minutes for older ones to expire")
@@ -62,6 +72,7 @@ func (u *uploads) create() (string, error) {
 	}
 	id := randomToken()
 	u.files[id] = &upload{
+		owner:   owner,
 		expires: time.Now().Add(uploadLifetime),
 		expiry:  time.AfterFunc(uploadLifetime, func() { u.remove(id) }),
 	}
@@ -102,11 +113,16 @@ func (u *uploads) dropSent(enough func() bool) {
 }
 
 // clear drops everything when the Matrix client stops.
-func (u *uploads) clear() {
+func (u *uploads) clear(owner *uploadOwner) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	for id := range u.files {
-		u.drop(id)
+	if owner != nil {
+		owner.closed = true
+	}
+	for id, f := range u.files {
+		if f.owner == owner {
+			u.drop(id)
+		}
 	}
 }
 
@@ -146,12 +162,12 @@ func (u *uploads) finish(id string, f *upload, data []byte, filename, mime strin
 }
 
 // get returns a stored file. The caller must not change data.
-func (u *uploads) get(id string) (data []byte, filename, mime string, err error) {
+func (u *uploads) get(owner *uploadOwner, id string) (data []byte, filename, mime string, err error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	f := u.files[id]
 	switch {
-	case f == nil:
+	case f == nil || f.owner != owner:
 		return nil, "", "", errors.New("unknown or expired upload_id; the file has to be uploaded again")
 	case f.state != uploadStored:
 		return nil, "", "", errors.New("no file has been uploaded for this upload_id yet; PUT it to the upload link first")
@@ -159,10 +175,10 @@ func (u *uploads) get(id string) (data []byte, filename, mime string, err error)
 	return f.data, f.filename, f.mime, nil
 }
 
-func (u *uploads) markSent(id string) {
+func (u *uploads) markSent(owner *uploadOwner, id string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if f := u.files[id]; f != nil {
+	if f := u.files[id]; f != nil && f.owner == owner {
 		f.sent = true
 	}
 }

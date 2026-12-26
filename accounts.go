@@ -24,6 +24,7 @@ type accounts struct {
 	mu      sync.Mutex
 	slots   map[id.UserID]*accountSlot
 	workers sync.WaitGroup
+	uploads uploads // global process budget with runtime-owned records
 }
 
 type accountSlot struct {
@@ -143,6 +144,7 @@ func (a *accounts) logout(ctx context.Context, session matrixSession) {
 func (a *accounts) retireLocked(ctx context.Context, slot *accountSlot, identity matrixIdentity) error {
 	if runtime := slot.runtime; runtime != nil && runtime.identity == identity {
 		runtime.cancel()
+		runtime.app.clearUploads()
 		slot.runtime = nil
 	}
 	return a.db.DoTxn(ctx, nil, func(ctx context.Context) error {
@@ -212,6 +214,7 @@ func (a *accounts) startLocked(ctx context.Context, slot *accountSlot, session m
 		app.Close()
 		return nil, err
 	}
+	app.uploads, app.uploadOwner = &a.uploads, &uploadOwner{identity: session.matrixIdentity}
 	runtime := &accountRuntime{identity: session.matrixIdentity, app: app, handler: newMCPHandler(app), ctx: workerCtx, cancel: cancel}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -225,6 +228,7 @@ func (a *accounts) startLocked(ctx context.Context, slot *accountSlot, session m
 		err := app.Run(workerCtx)
 		slot.mu.Lock()
 		runtime.cancel()
+		runtime.app.clearUploads()
 		if slot.runtime == runtime {
 			slot.runtime = nil
 			if errors.Is(err, errSessionRevoked) {

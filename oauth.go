@@ -171,6 +171,9 @@ func (o *OAuth) Handler() http.Handler {
 	mux.HandleFunc("POST /authorize", o.handleAuthorizeSubmit)
 	mux.HandleFunc("POST /token", o.handleToken)
 	mux.Handle("/mcp", o.originProtection.Handler(http.HandlerFunc(o.serveMCP)))
+	if o.accounts.cfg.toolAvailable("create_upload") {
+		o.accounts.uploads.Register(mux)
+	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		var ready int
 		if err := o.db.QueryRow(r.Context(), "SELECT 1").Scan(&ready); err != nil {
