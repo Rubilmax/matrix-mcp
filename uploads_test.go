@@ -88,6 +88,7 @@ func TestUploadAndSendFile(t *testing.T) {
 	}
 	app := enabledToolsTestApp(t, Config{PublicURL: "https://mcp.example.test"})
 	app.cli = cli
+	cli.StateStore = mautrix.NewMemoryStateStore()
 	cli.Crypto = uploadTestCrypto{beforeEncryption: func(content *event.MessageEventContent) {
 		mu.Lock()
 		defer mu.Unlock()
