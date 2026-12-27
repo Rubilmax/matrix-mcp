@@ -40,7 +40,6 @@ RUN go build -tags "goolm sqlite_fts5 sqlite_omit_load_extension libsqlite3" -tr
     && install -d -m 1777 /rootfs/tmp
 
 FROM scratch
-LABEL io.modelcontextprotocol.server.name="io.github.Antoni-Czaplicki/matrix-mcp"
 COPY --from=native /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=binary --chown=10001:10001 /rootfs/ /
 COPY --from=binary /out/matrix-mcp /usr/local/bin/matrix-mcp
