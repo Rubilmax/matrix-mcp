@@ -31,6 +31,9 @@ func TestSetTyping(t *testing.T) {
 			body = `[{"type":"m.room.member","state_key":"@me:example.test","content":{"membership":"join"}}]`
 		case path == "messages":
 			body = `{"chunk":[]}`
+		case req.Method == http.MethodGet && path == "state/m.room.encryption/":
+			// send_file checks the homeserver before uploading to a room without cached encryption.
+			status, body = http.StatusNotFound, `{"errcode":"M_NOT_FOUND"}`
 		case path == "typing/@me:example.test":
 			var in mautrix.ReqTyping
 			if err := json.NewDecoder(req.Body).Decode(&in); err != nil {
